@@ -417,32 +417,23 @@ public sealed class MapCatalog
         catch { return null; }
     }
 
-    /// <summary>Fallback: counts start waypoints 0-7 in [Waypoints] of the .map file.</summary>
+    /// <summary>Fallback: counts start waypoints 0-7 in [Waypoints] of the scenario.</summary>
     public static int? ParseWaypointMaxPlayers(string? mapPath)
     {
         if (string.IsNullOrWhiteSpace(mapPath) || !File.Exists(mapPath)) return null;
         try
         {
-            var inWaypoints = false;
+            IniFile ini;
+            if (PackedMapReader.IsPacked(mapPath) && PackedMapReader.TryReadMap(mapPath, out var packed))
+                ini = IniFile.FromBytes(packed);
+            else
+                ini = IniFile.Load(mapPath);
+
             var starts = new HashSet<int>();
-            foreach (var raw in File.ReadLines(mapPath))
-            {
-                var line = raw.Trim();
-                if (line.Length == 0 || line.StartsWith(';')) continue;
-                if (line.StartsWith('['))
-                {
-                    var end = line.IndexOf(']');
-                    var section = end > 1 ? line.Substring(1, end - 1) : "";
-                    inWaypoints = section.Equals("Waypoints", StringComparison.OrdinalIgnoreCase);
-                    continue;
-                }
-                if (!inWaypoints) continue;
-                var eq = line.IndexOf('=');
-                if (eq <= 0) continue;
-                if (int.TryParse(line.AsSpan(0, eq).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var wp)
+            foreach (var (key, _) in ini.Section("Waypoints"))
+                if (int.TryParse(key, NumberStyles.Integer, CultureInfo.InvariantCulture, out var wp)
                     && wp >= 0 && wp <= 7)
                     starts.Add(wp);
-            }
             return starts.Count > 0 ? starts.Count : null;
         }
         catch { return null; }

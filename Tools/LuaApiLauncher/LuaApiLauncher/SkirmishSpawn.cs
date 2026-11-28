@@ -15,16 +15,19 @@ public static class SkirmishSpawn
     public static string SpawnMapPath => Path.Combine(LauncherCore.Root, "spawnmap.ini");
 
     /// <summary>
-    /// The spawner needs an INI map it can read from disk. Packed maps
-    /// (.mmx/.yro) are MIX archives, so they cannot be copied to spawnmap.ini.
+    /// The spawner needs an INI map it can read from disk. A packed CnCNet map
+    /// (.mmx/.yro) is a MIX archive, but its payload is a plain .map, so we can
+    /// extract it on the fly instead of rejecting the map.
     /// </summary>
     public static bool SupportsMap(MapEntry? map)
     {
         if (map == null || string.IsNullOrWhiteSpace(map.FilePath) || !File.Exists(map.FilePath))
             return false;
         var ext = Path.GetExtension(map.FilePath);
-        return ext.Equals(".map", StringComparison.OrdinalIgnoreCase)
-               || ext.Equals(".yrm", StringComparison.OrdinalIgnoreCase);
+        if (ext.Equals(".map", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".yrm", StringComparison.OrdinalIgnoreCase))
+            return true;
+        return PackedMapReader.IsPacked(map.FilePath) && PackedMapReader.CanReadMap(map.FilePath);
     }
 
     public static void Write(SkirmishConfig cfg, MapEntry map)
@@ -189,11 +192,23 @@ public static class SkirmishSpawn
     /// </summary>
     private static void WriteSpawnMap(MapEntry map, SkirmishOptions options)
     {
-        if (!SupportsMap(map))
+        IniFile ini;
+        if (PackedMapReader.IsPacked(map.FilePath)
+            && PackedMapReader.TryReadMap(map.FilePath, out var packedBytes))
+        {
+            ini = IniFile.FromBytes(packedBytes);
+        }
+        else if (File.Exists(map.FilePath)
+                 && (Path.GetExtension(map.FilePath).Equals(".map", StringComparison.OrdinalIgnoreCase)
+                     || Path.GetExtension(map.FilePath).Equals(".yrm", StringComparison.OrdinalIgnoreCase)))
+        {
+            ini = IniFile.Load(map.FilePath);
+        }
+        else
+        {
             throw new UserFacingException(L10n.T(
                 "Для этой карты нет распакованного .map/.yrm файла. Выберите карту из списка, у которой есть .map."));
-
-        var ini = IniFile.Load(map.FilePath);
+        }
 
         if (options.AutoRepair)
             MergeMapCode(ini, "INI/Game Options/Auto Repair.ini");

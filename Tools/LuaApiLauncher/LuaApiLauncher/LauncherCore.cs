@@ -147,18 +147,22 @@ public sealed class IniFile
         try
         {
             if (!File.Exists(path)) return new(new List<string>(), Ansi, false);
-
-            var bytes = File.ReadAllBytes(path);
-            var (encoding, bom) = DetectEncoding(bytes);
-            var text = encoding.GetString(bytes);
-            if (bom && text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
-            return new(SplitLines(text), encoding, bom);
+            return FromBytes(File.ReadAllBytes(path));
         }
         catch (Exception ex)
         {
             LauncherLog.Error("Failed to read INI file: " + path, ex);
             return new(new List<string>(), Ansi, false);
         }
+    }
+
+    /// <summary>Same parsing as <see cref="Load"/>, for INI text from a packed map.</summary>
+    public static IniFile FromBytes(byte[] bytes)
+    {
+        var (encoding, bom) = DetectEncoding(bytes);
+        var text = encoding.GetString(bytes);
+        if (bom && text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
+        return new(SplitLines(text), encoding, bom);
     }
 
     /// <summary>
@@ -1682,12 +1686,12 @@ public static class LauncherCore
 
     public static (bool ok, string message) CheckGameRoot()
     {
-        var missing = new List<string>();
-        if (!Exists("gamemd.exe") && !Exists("gamemd-spawn.exe")) missing.Add("gamemd.exe");
-        if (!Directory.Exists(Path.Combine(Root, "Resources"))) missing.Add("Resources\\");
-        if (!Directory.Exists(Path.Combine(Root, "Client"))) missing.Add("Client\\");
-        if (missing.Count == 0) return (true, "");
-        return (false, string.Join(", ", missing));
+        // Resources\ and Client\ are part of a full CnCNet installation. The
+        // launcher has its own defaults for the INIs stored there, so a plain
+        // game folder with a mod installed is a valid root too - do not nag
+        // the player just because the optional client files are absent.
+        if (Exists("gamemd.exe") || Exists("gamemd-spawn.exe")) return (true, "");
+        return (false, "gamemd.exe");
     }
 
     public static List<KeyValuePair<string, string>> ScanRenderers()
