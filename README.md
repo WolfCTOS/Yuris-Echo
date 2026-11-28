@@ -26,6 +26,12 @@ Required engine extensions **not distributed in this repository**:
 
 Place these files in the Yuri's Revenge 1.001 game folder together with the files from this repository.
 
+The CnCNet client files needed to start a battle (`CnCNet-Spawner.dll`,
+`gamemd-spawn.exe`) are also not distributed here. If your game folder lacks
+them, run `Tools\fetch-client-files.ps1` once; it downloads the official files
+from the CnCNet YR package. `Tools\fetch-map-previews.ps1` does the same for the
+skirmish map previews.
+
 ## Install
 
 1. Copy the contents of this repository into the Yuri's Revenge 1.001 game
