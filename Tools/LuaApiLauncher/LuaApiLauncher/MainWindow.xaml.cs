@@ -3157,18 +3157,9 @@ public partial class MainWindow : Window
                 LauncherCore.Exists("gamemd-spawn.exe") ? "gamemd-spawn.exe" : LauncherCore.GameProcessName(_cfg));
             _ = WatchMissionLaunchAsync(started, gameProcess, mapName);
 
-            if (LauncherCore.WantsLuaApi(_cfg))
-            {
-                var dll = Path.Combine(LauncherCore.Root, "LuaAPI.dll");
-                _ = LuaApiInjector.InjectWhenGameStartsAsync(started, dll, gameProcess)
-                    .ContinueWith(t =>
-                    {
-                        var error = t.IsCompletedSuccessfully ? t.Result : t.Exception?.GetBaseException().Message;
-                        if (string.IsNullOrEmpty(error)) return;
-                        LauncherLog.Error("LuaAPI injection failed: " + error);
-                        Dispatcher.Invoke(() => SkirmishStatus.Text = error);
-                    }, TaskScheduler.Default);
-            }
+            // LuaAPI is injected by Syringe together with the other DLLs (and
+            // before the spawner patches MainLoop). A late LoadLibrary from the
+            // launcher would stack two MainLoop detours and crash the game.
         }
         catch (Exception ex)
         {

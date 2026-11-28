@@ -15,6 +15,9 @@ $branch = 'develop'
 $raw = "https://raw.githubusercontent.com/CnCNet/cncnet-yr-client-package/$branch/package/"
 
 $files = @(
+    'Ares.dll',             # engine extension the mod rules are built on
+    'ares.mix',
+    'Phobos.dll',           # engine extension (AttachEffect etc.)
     'CnCNet-Spawner.dll',   # reads spawn.ini / spawnmap.ini inside the game
     'gamemd-spawn.exe'      # game executable patched for -SPAWN
 )

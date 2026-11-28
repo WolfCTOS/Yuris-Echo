@@ -1461,6 +1461,13 @@ public static class LauncherCore
     private static List<string> BuildSpawnSyringeArgs(string gameExe, ClientLaunchDefinition def)
     {
         var dlls = new List<string>();
+
+        // NOTE: LuaAPI.dll is deliberately NOT injected here. The CnCNet
+        // spawner (and gamemd-spawn.exe) patch MainLoop @ 0x55D360, and LuaAPI
+        // hooks the same entry point. Whichever detour is installed second
+        // chains back into the first, so the game dies with a stack overflow
+        // during the map load. Syringe also ignores LuaAPI.dll (no handshake
+        // export). Skirmish runs with the engine extensions only.
         string? argsValue = null;
 
         foreach (var p in def.ExtraParams)
