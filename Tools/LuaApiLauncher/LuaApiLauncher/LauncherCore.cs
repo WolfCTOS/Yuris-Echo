@@ -407,7 +407,7 @@ public sealed class SkirmishOptions
     public int Credits { get; set; } = 10000;      // cmbCredits default index 5
     /// <summary>
     /// UI game speed: 1 = slowest, 7 = fastest (7 levels). Converted to the
-    /// engine/spawner value 0..6 (0 slowest, 6 fastest) when launching.
+    /// engine/spawner value 0..6 (0 fastest, 6 slowest) when launching.
     /// </summary>
     public int GameSpeed { get; set; } = 7;         // fastest by default
     public int UnitCount { get; set; } = 0;         // cmbStartingUnits default index 10
@@ -750,17 +750,11 @@ public static class LauncherCore
     public const int MinEngineGameSpeed = 0;
     public const int MaxEngineGameSpeed = 6;
 
-    /// <summary>
-    /// UI speed 1..7 (1 slowest, 7 fastest) -> engine/spawner 0..6.
-    /// RA2MD.INI and spawn.ini store the speed level itself: 0 is slowest and
-    /// 6 is fastest (the retail RA2MD.INI default is 6). Writing 0 for UI 7
-    /// made the game crawl despite the launcher showing the fastest setting.
-    /// </summary>
-    public static int UiToEngineGameSpeed(int uiSpeed) => NormalizeUiGameSpeed(uiSpeed) - MinUiGameSpeed;
+    /// <summary>UI speed 1..7 (1 slowest, 7 fastest) -> engine/spawner 0..6 (0 fastest, 6 slowest).</summary>
+    public static int UiToEngineGameSpeed(int uiSpeed) => 7 - NormalizeUiGameSpeed(uiSpeed);
 
-    /// <summary>Engine/spawner speed 0..6 (0 slowest, 6 fastest) -> UI speed 1..7.</summary>
-    public static int EngineToUiGameSpeed(int engineSpeed) =>
-        Math.Clamp(engineSpeed, MinEngineGameSpeed, MaxEngineGameSpeed) + MinUiGameSpeed;
+    /// <summary>Engine/spawner speed 0..6 (0 fastest, 6 slowest) -> UI speed 1..7 (1 slowest, 7 fastest).</summary>
+    public static int EngineToUiGameSpeed(int engineSpeed) => 7 - Math.Clamp(engineSpeed, MinEngineGameSpeed, MaxEngineGameSpeed);
 
     public static int NormalizeUiGameSpeed(int uiSpeed) => Math.Clamp(uiSpeed, MinUiGameSpeed, MaxUiGameSpeed);
 
@@ -1209,7 +1203,7 @@ public static class LauncherCore
     public sealed class GameSpeedConstraint
     {
         public bool Disable { get; init; }
-        /// <summary>Engine cap value 0..6 (6 fastest). The effective engine speed must not exceed it.</summary>
+        /// <summary>Engine cap value 0..6 (0 fastest). The effective engine speed must be >= cap (i.e. not faster than cap).</summary>
         public int? MaxEngineSpeed { get; init; }
         public string Source { get; init; } = "";
 
@@ -1220,7 +1214,7 @@ public static class LauncherCore
             if (MaxEngineSpeed is int cap)
             {
                 var engine = UiToEngineGameSpeed(uiSpeed);
-                if (engine > cap) engine = cap; // higher engine = faster, cap limits the fastest allowed
+                if (engine < cap) engine = cap; // lower engine = faster, cap limits fastest allowed
                 return EngineToUiGameSpeed(engine);
             }
             return uiSpeed;
@@ -1233,7 +1227,7 @@ public static class LauncherCore
             if (MaxEngineSpeed is int cap)
             {
                 var limitedUi = EngineToUiGameSpeed(cap);
-                if (UiToEngineGameSpeed(requestedUi) > cap)
+                if (UiToEngineGameSpeed(requestedUi) < cap)
                     return L10n.F("Режим/карта ограничивает максимальную скорость до «{0}» ({1}).", GameSpeedLabel(limitedUi), Source);
             }
             return null;
