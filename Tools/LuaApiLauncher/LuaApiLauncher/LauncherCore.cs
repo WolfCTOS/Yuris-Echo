@@ -407,7 +407,7 @@ public sealed class SkirmishOptions
     public int Credits { get; set; } = 10000;      // cmbCredits default index 5
     /// <summary>
     /// UI game speed: 1 = slowest, 7 = fastest (7 levels). Converted to the
-    /// engine/spawner value 0..6 (0 fastest, 6 slowest) when launching.
+    /// engine/spawner value 0..6 (0 slowest, 6 fastest) when launching.
     /// </summary>
     public int GameSpeed { get; set; } = 7;         // fastest by default
     public int UnitCount { get; set; } = 0;         // cmbStartingUnits default index 10
@@ -750,11 +750,17 @@ public static class LauncherCore
     public const int MinEngineGameSpeed = 0;
     public const int MaxEngineGameSpeed = 6;
 
-    /// <summary>UI speed 1..7 (1 slowest, 7 fastest) -> engine/spawner 0..6 (0 fastest, 6 slowest).</summary>
-    public static int UiToEngineGameSpeed(int uiSpeed) => 7 - NormalizeUiGameSpeed(uiSpeed);
+    /// <summary>
+    /// UI speed 1..7 (1 slowest, 7 fastest) -> engine/spawner 0..6.
+    /// RA2MD.INI and spawn.ini store the speed level itself: 0 is slowest and
+    /// 6 is fastest (the retail RA2MD.INI default is 6). Writing 0 for UI 7
+    /// made the game crawl despite the launcher showing the fastest setting.
+    /// </summary>
+    public static int UiToEngineGameSpeed(int uiSpeed) => NormalizeUiGameSpeed(uiSpeed) - MinUiGameSpeed;
 
-    /// <summary>Engine/spawner speed 0..6 (0 fastest, 6 slowest) -> UI speed 1..7 (1 slowest, 7 fastest).</summary>
-    public static int EngineToUiGameSpeed(int engineSpeed) => 7 - Math.Clamp(engineSpeed, MinEngineGameSpeed, MaxEngineGameSpeed);
+    /// <summary>Engine/spawner speed 0..6 (0 slowest, 6 fastest) -> UI speed 1..7.</summary>
+    public static int EngineToUiGameSpeed(int engineSpeed) =>
+        Math.Clamp(engineSpeed, MinEngineGameSpeed, MaxEngineGameSpeed) + MinUiGameSpeed;
 
     public static int NormalizeUiGameSpeed(int uiSpeed) => Math.Clamp(uiSpeed, MinUiGameSpeed, MaxUiGameSpeed);
 
@@ -1203,7 +1209,7 @@ public static class LauncherCore
     public sealed class GameSpeedConstraint
     {
         public bool Disable { get; init; }
-        /// <summary>Engine cap value 0..6 (0 fastest). When set, effective engine speed must be >= cap (i.e. not faster than cap).</summary>
+        /// <summary>Engine cap value 0..6 (6 fastest). The effective engine speed must not exceed it.</summary>
         public int? MaxEngineSpeed { get; init; }
         public string Source { get; init; } = "";
 
@@ -1214,7 +1220,7 @@ public static class LauncherCore
             if (MaxEngineSpeed is int cap)
             {
                 var engine = UiToEngineGameSpeed(uiSpeed);
-                if (engine < cap) engine = cap; // lower engine = faster, cap limits fastest allowed
+                if (engine > cap) engine = cap; // higher engine = faster, cap limits the fastest allowed
                 return EngineToUiGameSpeed(engine);
             }
             return uiSpeed;
@@ -1227,7 +1233,7 @@ public static class LauncherCore
             if (MaxEngineSpeed is int cap)
             {
                 var limitedUi = EngineToUiGameSpeed(cap);
-                if (UiToEngineGameSpeed(requestedUi) < cap)
+                if (UiToEngineGameSpeed(requestedUi) > cap)
                     return L10n.F("Режим/карта ограничивает максимальную скорость до «{0}» ({1}).", GameSpeedLabel(limitedUi), Source);
             }
             return null;
@@ -1475,6 +1481,10 @@ public static class LauncherCore
             if (p.StartsWith("-i=", StringComparison.OrdinalIgnoreCase))
             {
                 var dll = p[3..];
+                // The note above has to be enforced, not just documented:
+                // a client definition that still lists LuaAPI.dll must not
+                // put a second MainLoop/StringTable detour into the game.
+                if (dll.Equals("LuaAPI.dll", StringComparison.OrdinalIgnoreCase)) continue;
                 if (!Exists(dll)) continue; // a DLL this installation does not have
                 if (!dlls.Contains(p, StringComparer.OrdinalIgnoreCase)) dlls.Add(p);
             }
@@ -1482,6 +1492,21 @@ public static class LauncherCore
             {
                 argsValue = p["--args=".Length..];
             }
+        }
+
+        // Ares and Phobos supply rules and CSF labels. A bare game folder has
+        // no ClientDefinitions.ini, so add the extensions when they are
+        // installed - otherwise the game starts without their string tables
+        // and every in-game label (including the loading screen) is blank.
+        foreach (var required in new[] { "Ares.dll", "Phobos.dll" })
+        {
+            if (!Exists(required))
+            {
+                LauncherLog.Warn("Missing " + required + ": labels from its CSF will be blank");
+                continue;
+            }
+            if (!dlls.Any(d => d.EndsWith(required, StringComparison.OrdinalIgnoreCase)))
+                dlls.Add("-i=" + required);
         }
 
         // The mission spawner is what turns spawn.ini into a running mission.
