@@ -1203,7 +1203,7 @@ public static class LauncherCore
     public sealed class GameSpeedConstraint
     {
         public bool Disable { get; init; }
-        /// <summary>Engine cap value 0..6 (0 fastest). When set, effective engine speed must be >= cap (i.e. not faster than cap).</summary>
+        /// <summary>Engine cap value 0..6 (0 fastest). The effective engine speed must be >= cap (i.e. not faster than cap).</summary>
         public int? MaxEngineSpeed { get; init; }
         public string Source { get; init; } = "";
 
@@ -1475,6 +1475,10 @@ public static class LauncherCore
             if (p.StartsWith("-i=", StringComparison.OrdinalIgnoreCase))
             {
                 var dll = p[3..];
+                // The note above has to be enforced, not just documented:
+                // a client definition that still lists LuaAPI.dll must not
+                // put a second MainLoop/StringTable detour into the game.
+                if (dll.Equals("LuaAPI.dll", StringComparison.OrdinalIgnoreCase)) continue;
                 if (!Exists(dll)) continue; // a DLL this installation does not have
                 if (!dlls.Contains(p, StringComparer.OrdinalIgnoreCase)) dlls.Add(p);
             }
@@ -1482,6 +1486,21 @@ public static class LauncherCore
             {
                 argsValue = p["--args=".Length..];
             }
+        }
+
+        // Ares and Phobos supply rules and CSF labels. A bare game folder has
+        // no ClientDefinitions.ini, so add the extensions when they are
+        // installed - otherwise the game starts without their string tables
+        // and every in-game label (including the loading screen) is blank.
+        foreach (var required in new[] { "Ares.dll", "Phobos.dll" })
+        {
+            if (!Exists(required))
+            {
+                LauncherLog.Warn("Missing " + required + ": labels from its CSF will be blank");
+                continue;
+            }
+            if (!dlls.Any(d => d.EndsWith(required, StringComparison.OrdinalIgnoreCase)))
+                dlls.Add("-i=" + required);
         }
 
         // The mission spawner is what turns spawn.ini into a running mission.
