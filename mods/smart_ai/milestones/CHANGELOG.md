@@ -24,14 +24,21 @@
   (owning ANY type of a group satisfies it; POWER/FACTORY/BARRACKS/RADAR/
   TECH/PROC resolve through the Rules build groups; `PrerequisiteOverride`
   honored), and `buildEnsure` recursively builds missing prerequisites before
-  the target (depth-capped, cycle-guarded). `AI.GetBuildableBuildings` also
-  drops types the house may not own - `HouseClass::CanBuild` skips the whole
-  prerequisite loop for AI houses. MCV deployment is handled by us because the
+  the target (depth-capped, cycle-guarded, fail-closed: an unsatisfiable group
+  blocks the target instead of being ignored). `AI.GetBuildableBuildings`
+  drops construction yards (MCV deployment owns them) and types the house may
+  not own - `HouseClass::CanBuild` skips the whole prerequisite loop for AI
+  houses. Positive prerequisite indices resolve through the engine's
+  `Fetch_Techno_Type` (0x48DCD0), with an array-scan fallback; the groups=0 log
+  hidden bug is closed. Fallback plan rows keep the base growing after the
+  opening plan (power x5, defense x6, refinery x4, war factory x2) instead of
+  idling at 50+ buildable types. MCV deployment is handled by us because the
   vanilla base update no longer runs. Decision cadence 300f; control refreshed
   every scan.
-- **Harness.** `tools/tmp/smartai_build_test.lua` **6/6** (power deficit
+- **Harness.** `tools/tmp/smartai_build_test.lua` **7/7** (power deficit
   first, control refresh, busy-factory silence, plan pick, missing prerequisite
-  built before target, target built after the group is satisfied).
+  built before target, target built after the group is satisfied,
+  unsatisfiable prerequisite blocks the target).
 - Grade: IMPLEMENTED + BUILT + HARNESS VERIFIED. **Live verification
   pending** (match -> `[SMARTAI][BUILD_ORDER]` lines and a base that keeps
   growing with vanilla construction decisions off).

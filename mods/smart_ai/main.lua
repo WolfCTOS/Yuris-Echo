@@ -1,4 +1,4 @@
--- Version- Alpha 0.1.0
+-- Version- Alpha 0.2.0
 local util = require("framework.util")
 local ForceGroup = require("framework.force_group")
 local Tactical = require("framework.tactical")
@@ -1624,6 +1624,12 @@ local BUILD_PLAN = {
     { role = "tech",     want = 1, types = { "NATECH", "GATECH", "YATECH" } },
     { role = "defense",  want = 2, types = { "NALASR", "GAPILL", "YAGGUN" } },
     { role = "refinery", want = 3, types = { "NAREFN", "GAREFN", "YAREFN" } },
+    -- Fallback cycle: once the opening plan is satisfied the house used to
+    -- idle (log: ~20k frames at 56 buildable types). Same rows, higher wants.
+    { role = "power",    want = 5, types = BUILD_POWER_TYPES },
+    { role = "defense",  want = 6, types = { "NALASR", "GAPILL", "YAGGUN" } },
+    { role = "refinery", want = 4, types = { "NAREFN", "GAREFN", "YAREFN" } },
+    { role = "war",      want = 2, types = { "NAWEAP", "GAWEAP", "YAWEAP" } },
 }
 
 local function buildRoleCount(list, counts)
@@ -1644,11 +1650,15 @@ end
 -- Returns the type to build next on the way to `target`, or nil.
 -- Prerequisite groups come from the engine (AI.GetPrerequisiteGroups);
 -- a group is satisfied by ANY of its types. Depth-capped + cycle-guarded.
+-- Fail-closed: an unsatisfiable group blocks the target instead of being
+-- silently ignored (groups=0 in the log hid exactly that).
 local function buildEnsure(h, target, counts, buildable, depth, seen)
     if depth > BUILD_MAX_DEPTH then return nil end
     seen = seen or {}
     if seen[target] then return nil end
     seen[target] = true
+
+    local blocked = false
 
     if type(AI) == "table" and type(AI.GetPrerequisiteGroups) == "function" then
         local okG, groups = pcall(AI.GetPrerequisiteGroups, h, target)
@@ -1662,18 +1672,20 @@ local function buildEnsure(h, target, counts, buildable, depth, seen)
                     end
                     if pick then
                         -- Its own prerequisites come first.
-                        return buildEnsure(h, pick, counts, buildable, depth + 1, seen)
-                            or pick
+                        local deeper = buildEnsure(h, pick, counts, buildable, depth + 1, seen)
+                        if deeper then return deeper end
                     end
                     for _, t in ipairs(group) do
                         local deeper = buildEnsure(h, t, counts, buildable, depth + 1, seen)
                         if deeper then return deeper end
                     end
+                    blocked = true
                 end
             end
         end
     end
 
+    if blocked then return nil end
     if buildable[target] then return target end
     return nil
 end
