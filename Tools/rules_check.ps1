@@ -210,7 +210,9 @@ foreach ($line in $lines) {
     if ($v -notmatch '^([^=]+)=(.*)$') { continue }
     $fname = $Matches[1].Trim()
     $houses = @($Matches[2] -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_.Length -gt 0 })
-    if ($houses.Count -eq 0) { $badfaction += ($fname + ' (no houses)'); continue }
+    # An entry with an empty value is a group header in the launcher dropdown
+    # (e.g. "Евросоюз=" above the European factions): not selectable, no houses.
+    if ($houses.Count -eq 0) { continue }
     foreach ($h in $houses) {
         if ($countryHouses -notcontains $h) { $badfaction += ($fname + ' -> ' + $h) }
     }
