@@ -1615,6 +1615,28 @@ local BUILD_POWER_TYPES = { "NAPOWR", "GAPOWR", "YAPOWR" }
 -- Role plan, top to bottom. "want" counts all candidate types together
 -- (a house with 2 refineries satisfies the refinery row). The same role
 -- may appear twice with a bigger want: rows are a staged plan, not a set.
+-- Superweapon buildings (rulesmd IDs verified): Allied Chronosphere/
+-- Lightning Storm, Soviet Iron Curtain/Nuke launcher, Yuri Genetic
+-- Converter/Psychic Dominator. Prerequisites resolve through the engine
+-- groups in buildEnsure (battle lab + CY); BuildLimit=1 per type in rules.
+-- Order mirrors vanilla AI priorities: Chronosphere / Iron Curtain
+-- (support SWs) first, then offensive Lightning Storm / Nuke / Dominator.
+local BUILD_SW_TYPES = { "GACSPH", "NAIRON", "GAWEAT", "NAMISL", "YAPPET", "YAGNTC" }
+
+-- SuperClass type -> building that provides it (for squad assembly,
+-- step 3). Force Shield is granted by every battle lab and needs no
+-- separate guard post, so it is intentionally not mapped here.
+local SW_BUILDING_FOR = {
+    LightningStormSpecial = { GAWEAT = true },
+    ChronoSphereSpecial = { GACSPH = true },
+    IronCurtainSpecial = { NAIRON = true },
+    NukeSpecial = { NAMISL = true },
+    GeneticConverterSpecial = { YAGNTC = true },
+    PsychicDominatorSpecial = { YAPPET = true },
+}
+local SW_SQUAD_N = 4          -- units held near the SW building
+local SW_SQUAD_SOON = 1800    -- frames before ready: start assembling
+
 local BUILD_PLAN = {
     { role = "barracks", want = 1, types = { "NAHAND", "GAPILE", "YABRCK" } },
     { role = "refinery", want = 2, types = { "NAREFN", "GAREFN", "YAREFN" } },
@@ -1622,6 +1644,8 @@ local BUILD_PLAN = {
     { role = "power",    want = 3, types = BUILD_POWER_TYPES },
     { role = "radar",    want = 1, types = { "NARADR", "GAAIRC", "YAGRND" } },
     { role = "tech",     want = 1, types = { "NATECH", "GATECH", "YATECH" } },
+    { role = "superweapon", want = 1, types = BUILD_SW_TYPES },
+    { role = "superweapon", want = 2, types = BUILD_SW_TYPES },
     { role = "defense",  want = 2, types = { "NALASR", "GAPILL", "YAGGUN" } },
     { role = "refinery", want = 3, types = { "NAREFN", "GAREFN", "YAREFN" } },
     -- Fallback cycle: once the opening plan is satisfied the house used to
@@ -1720,7 +1744,8 @@ local function buildDirectorTick(frame, aiHouses, units, buildings)
             local st = bdState[h]
             if not st then
                 st = { last = frame - BUILD_DECIDE_EVERY,
-                    idleLogged = frame - BUILD_IDLE_LOG_EVERY }
+                    idleLogged = frame - BUILD_IDLE_LOG_EVERY,
+                    attempts = {} }
                 bdState[h] = st
             end
 
@@ -1767,6 +1792,60 @@ local function buildDirectorTick(frame, aiHouses, units, buildings)
                         end
                     end
 
+                    -- Placement-failure memory: a type ordered repeatedly
+                    -- (factory frees -> director re-queues) without ever
+                    -- standing in the snapshot failed placement every
+                    -- cycle (live: NAIRON x20 starved the whole plan for
+                    -- 40k frames while the base fell behind). After 4 such
+                    -- attempts with zero standing, drop it from this
+                    -- house's buildable set so the plan falls through to
+                    -- the next type/row. The exclusion is temporary
+                    -- (18000f cooldown, attempts carry their last frame):
+                    -- base layout changes after losses, and a type that
+                    -- could not fit may fit later - permanent exclusion
+                    -- left a Soviet house with no superweapon at all once
+                    -- both NAIRON and NAMISL placement-failed. Standing
+                    -- resets the counter, so legitimate rebuilds still work.
+                    if st.attempts then
+                        for t, att in pairs(st.attempts) do
+                            if type(att) == "table" then
+                                if (counts[t] or 0) > 0 then
+                                    st.attempts[t] = nil
+                                elseif frame - (att.frame or 0) > 18000 then
+                                    st.attempts[t] = nil
+                                elseif (att.n or 0) >= 4 and buildable[t] then
+                                    buildable[t] = nil
+                                    nBuildable = nBuildable - 1
+                                end
+                            end
+                        end
+                    end
+
+                    -- SW diagnostic (step 1 follow-up): battle lab owned but
+                    -- no SW building queued yet -> log per-type buildable
+                    -- flags + prerequisite group counts, throttled. Answers
+                    -- "why was the superweapon row skipped" from one match.
+                    local hasLab = (counts.GATECH or 0) > 0 or (counts.NATECH or 0) > 0
+                        or (counts.YATECH or 0) > 0
+                    local hasSW = false
+                    for _, t in ipairs(BUILD_SW_TYPES) do
+                        if (counts[t] or 0) > 0 then hasSW = true; break end
+                    end
+                    if hasLab and not hasSW and frame - (st.swLogged or 0) >= 1800 then
+                        st.swLogged = frame
+                        local parts = {}
+                        for _, t in ipairs(BUILD_SW_TYPES) do
+                            local g = -1
+                            local okGt, gt = pcall(AI.GetPrerequisiteGroups, h, t)
+                            if okGt and type(gt) == "table" then g = #gt end
+                            parts[#parts + 1] = string.format("%s:b=%s,g=%d",
+                                t, tostring(buildable[t] == true), g)
+                        end
+                        dlog("BUILD_SW_DEBUG", frame, string.format(
+                            "house=%s lab=true sw=false %s",
+                            tostring(h:GetName()), table.concat(parts, " ")))
+                    end
+
                     local pick, role = buildPick(h, counts, buildable)
                     if pick then
                         -- Retry on the next decision window even on failure:
@@ -1784,6 +1863,12 @@ local function buildDirectorTick(frame, aiHouses, units, buildings)
                         end
                         local okQ, queued = pcall(AI.QueueBuilding, h, pick)
                         if okQ and queued == true then
+                            if not st.attempts then st.attempts = {} end
+                            local att = st.attempts[pick]
+                            if type(att) ~= "table" then att = { n = 0, frame = frame } end
+                            att.n = att.n + 1
+                            att.frame = frame
+                            st.attempts[pick] = att
                             dlog("BUILD_ORDER", frame, string.format(
                                 "house=%s role=%s type=%s prereq_ok=%s groups=%d missing=%s",
                                 tostring(h:GetName()), role, pick,
@@ -1796,6 +1881,306 @@ local function buildDirectorTick(frame, aiHouses, units, buildings)
                         dlog("BUILD_IDLE", frame, string.format(
                             "house=%s buildable=%d reason=no_plan_item",
                             tostring(h:GetName()), nBuildable))
+                    end
+                end
+            end
+
+            -- SW readiness watch (step 2, log-only): log present/ready
+            -- transitions so charge cadence is measured before step 3
+            -- (squad assembly) relies on it. Poll cadence = decide window.
+            if type(AI.GetSuperWeaponState) == "function"
+                and frame - (st.swPoll or 0) >= BUILD_DECIDE_EVERY then
+                st.swPoll = frame
+                local okS, supers = pcall(AI.GetSuperWeaponState, h)
+                if okS and type(supers) == "table" then
+                    st.swState = supers
+                    if not st.swReady then st.swReady = {} end
+                    if not st.swPresent then st.swPresent = {} end
+                    if not st.swPresentFrame then st.swPresentFrame = {} end
+                    for _, s in ipairs(supers) do
+                        if type(s) == "table" and type(s.type) == "string" then
+                            -- Charge-start estimate for ready-soon math:
+                            -- present rising edge timestamped this poll.
+                            if s.present == true and not st.swPresent[s.type] then
+                                st.swPresentFrame[s.type] = frame
+                            end
+                            st.swPresent[s.type] = (s.present == true)
+                            local key = s.type .. ":" .. (s.ready and "1" or "0")
+                                .. ":" .. (s.present and "1" or "0")
+                            if st.swReady[s.type] ~= key then
+                                st.swReady[s.type] = key
+                                dlog("BUILD_SW_STATE", frame, string.format(
+                                    "house=%s type=%s present=%s ready=%s readyFrame=%s recharge=%s",
+                                    tostring(h:GetName()), s.type,
+                                    tostring(s.present == true), tostring(s.ready == true),
+                                    tostring(s.readyFrame), tostring(s.recharge)))
+                            end
+                        end
+                    end
+                end
+            end
+
+            -- SW squad assembly (step 3): when a superweapon is present
+            -- and ready-soon (charge estimate from the present rising
+            -- edge) or ready, gather a small squad at a hold point near
+            -- its building. Firing stays vanilla for now (step 4 needs a
+            -- Fire_SW binding): Chronosphere in particular is never
+            -- fired by vanilla AI, so its squad simply waits at the post.
+            if frame - (st.swSquadLast or 0) >= BUILD_DECIDE_EVERY then
+                st.swSquadLast = frame
+                if not st.swSquad then st.swSquad = {} end
+                local alive = {}
+                for _, e in ipairs(units) do alive[e.id] = true end
+                for id in pairs(st.swSquad) do
+                    if not alive[id] then st.swSquad[id] = nil end
+                end
+
+                local targetB, targetSW = nil, nil
+                if st.swState then
+                    for _, s in ipairs(st.swState) do
+                        if type(s) == "table" and s.present == true
+                            and SW_BUILDING_FOR[s.type] then
+                            local rem = nil
+                            if s.ready == true then
+                                rem = 0
+                            elseif st.swPresentFrame and st.swPresentFrame[s.type]
+                                and type(s.recharge) == "number" then
+                                rem = s.recharge - (frame - st.swPresentFrame[s.type])
+                            end
+                            if rem ~= nil and rem <= SW_SQUAD_SOON then
+                                for _, b in ipairs(buildings) do
+                                    if b.oh == h and b.hasPos
+                                        and typeIn(SW_BUILDING_FOR[s.type], b.t) then
+                                        targetB, targetSW = b, s.type
+                                        break
+                                    end
+                                end
+                                if targetB then break end
+                            end
+                        end
+                    end
+                end
+
+                if targetB then
+                    -- Hold point: from the SW building toward own base
+                    -- centroid, up to 6 cells out (clear of the footprint,
+                    -- still at the post when the weapon comes ready).
+                    local cx, cy, cn = 0, 0, 0
+                    for _, b in ipairs(buildings) do
+                        if b.oh == h and b.hasPos then
+                            cx, cy, cn = cx + b.x, cy + b.y, cn + 1
+                        end
+                    end
+                    local tx, ty = targetB.x + 6, targetB.y
+                    if cn > 0 then
+                        cx, cy = cx / cn, cy / cn
+                        local dx, dy = cx - targetB.x, cy - targetB.y
+                        local d2 = dx * dx + dy * dy
+                        if d2 > 36 then
+                            local d = math.sqrt(d2)
+                            tx = math.floor(targetB.x + dx * 6 / d + 0.5)
+                            ty = math.floor(targetB.y + dy * 6 / d + 0.5)
+                        elseif d2 > 0 then
+                            tx, ty = math.floor(cx + 0.5), math.floor(cy + 0.5)
+                        end
+                    end
+
+                    local cands = {}
+                    for _, e in ipairs(units) do
+                        if e.oh == h and e.hasPos
+                            and (e.k == "unit" or e.k == "infantry")
+                            and not HARVESTER_TYPES[e.t] and not MCV_TYPES[e.t]
+                            and (e.idle or e.attacking == false) then
+                            cands[#cands + 1] = e
+                        end
+                    end
+                    table.sort(cands, function(a, b)
+                        local da = dist2(a.x, a.y, tx, ty)
+                        local db = dist2(b.x, b.y, tx, ty)
+                        if da ~= db then return da < db end
+                        return a.id < b.id
+                    end)
+
+                    local ordered = 0
+                    for i = 1, math.min(SW_SQUAD_N, #cands) do
+                        local e = cands[i]
+                        local mem = st.swSquad[e.id]
+                        if not (mem and dist2(e.x, e.y, mem.x, mem.y) <= 4) then
+                            if orderMoveTracked(e, tx, ty, "SW_SQUAD", frame) then
+                                st.swSquad[e.id] = { x = tx, y = ty, frame = frame }
+                                ordered = ordered + 1
+                            end
+                        end
+                    end
+                    if ordered > 0 then
+                        dlog("SW_SQUAD", frame, string.format(
+                            "house=%s sw=%s building=%s at=%d,%d ordered=%d",
+                            tostring(h:GetName()), targetSW, targetB.t, tx, ty, ordered))
+                    end
+                elseif next(st.swSquad) ~= nil then
+                    st.swSquad = {}
+                end
+            end
+
+            -- SW fire control (step 4): vanilla auto-fire is hooked off,
+            -- so launches are ours. Offensive supers fire at the densest
+            -- enemy cluster over a value threshold; Iron Curtain covers
+            -- the densest own cluster under nearby enemy pressure;
+            -- Chronosphere follows the vanilla two-step (sphere at the
+            -- squad post cell, warp at the target).
+            if type(AI.FireSuperWeapon) == "function" and st.swState
+                and frame - (st.swFireLast or 0) >= BUILD_DECIDE_EVERY then
+                st.swFireLast = frame
+
+                local function isEnemy(e)
+                    if not e.oh or e.oh == h or not e.hasPos then return false end
+                    if util.is_neutral_house(e.oh) then return false end
+                    local okA, al = pcall(e.oh.IsAlliedWith, e.oh, h)
+                    return not (okA and al == true)
+                end
+
+                -- Densest cluster center + summed cost within radius 10.
+                local function bestCluster(pool)
+                    local bestV, bestX, bestY = 0, nil, nil
+                    for _, c in ipairs(pool) do
+                        local v = 0
+                        for _, e in ipairs(pool) do
+                            if dist2(e.x, e.y, c.x, c.y) <= 100 then
+                                v = v + (e.cost or 0)
+                            end
+                        end
+                        if v > bestV then bestV, bestX, bestY = v, c.x, c.y end
+                    end
+                    return bestV, bestX, bestY
+                end
+
+                local function swReady(t)
+                    for _, s in ipairs(st.swState) do
+                        if s.type == t and s.present == true and s.ready == true
+                            and s.suspended ~= true then
+                            return true
+                        end
+                    end
+                    return false
+                end
+
+                local function fullPower()
+                    local okO, out = pcall(h.GetPowerOutput, h)
+                    local okD, dr = pcall(h.GetPowerDrain, h)
+                    return okO and okD and type(out) == "number"
+                        and type(dr) == "number" and out >= dr
+                end
+
+                local firedType = nil
+                local function tryFire(t, x, y)
+                    local okF, res = pcall(AI.FireSuperWeapon, h, t, x, y)
+                    if okF and res == true then
+                        firedType = t
+                        dlog("SW_FIRE", frame, string.format(
+                            "house=%s type=%s at=%d,%d",
+                            tostring(h:GetName()), t, x, y))
+                        return true
+                    end
+                    return false
+                end
+
+                local enemyPool = {}
+                for _, e in ipairs(units) do
+                    if isEnemy(e) and not util.CIVIL_TYPES[e.t] then
+                        enemyPool[#enemyPool + 1] = e
+                    end
+                end
+                for _, b in ipairs(buildings) do
+                    if isEnemy(b) then enemyPool[#enemyPool + 1] = b end
+                end
+
+                -- Chronosphere pair: sphere at the squad post cell, warp
+                -- at the target (vanilla TMission_CHRONO_ATTACK order).
+                -- Warp readiness is NOT prechecked: the warp super is not
+                -- present on its own (live log: never present), vanilla
+                -- fires sphere first and warp right after in the same tick.
+                -- One sphere shot per readiness cycle: if the warp is
+                -- rejected the sphere must not re-fire every window.
+                local sphereRec = nil
+                for _, s in ipairs(st.swState) do
+                    if s.type == "ChronoSphereSpecial" then sphereRec = s; break end
+                end
+                if sphereRec and sphereRec.ready == true
+                    and st.swChronoFiredFrame ~= sphereRec.readyFrame
+                    and fullPower() and st.swSquad and next(st.swSquad) ~= nil then
+                    local eV, eX, eY = bestCluster(enemyPool)
+                    if eX and eV >= 4000 then
+                        local mem = nil
+                        for _, m in pairs(st.swSquad) do mem = m; break end
+                        if mem and tryFire("ChronoSphereSpecial", mem.x, mem.y) then
+                            st.swChronoFiredFrame = sphereRec.readyFrame
+                            tryFire("ChronoWarpSpecial", eX, eY)
+                        end
+                    end
+                end
+
+                -- Iron Curtain: cover densest own combat cluster when
+                -- enemies mass near it.
+                if not firedType and swReady("IronCurtainSpecial") and fullPower() then
+                    local ownPool = {}
+                    for _, e in ipairs(units) do
+                        if e.oh == h and e.hasPos
+                            and (e.k == "unit" or e.k == "infantry")
+                            and not HARVESTER_TYPES[e.t] and not MCV_TYPES[e.t] then
+                            ownPool[#ownPool + 1] = e
+                        end
+                    end
+                    local oV, oX, oY = bestCluster(ownPool)
+                    if oX and oV >= 3000 then
+                        local foeNear = 0
+                        for _, e in ipairs(enemyPool) do
+                            if dist2(e.x, e.y, oX, oY) <= 625 then
+                                foeNear = foeNear + 1
+                            end
+                        end
+                        if foeNear >= 3 then
+                            tryFire("IronCurtainSpecial", oX, oY)
+                        end
+                    end
+                end
+
+                -- Offensive supers on the densest enemy cluster. Target
+                -- pools differ per weapon: Genetic Converter only hurts
+                -- infantry (firing it at a base wastes the charge - live
+                -- log), Psychic Dominator only affects mobile units,
+                -- Lightning Storm / Nuke hit everything.
+                if not firedType and swReady("LightningStormSpecial") then
+                    local eV, eX, eY = bestCluster(enemyPool)
+                    if eX and eV >= 4000 then
+                        tryFire("LightningStormSpecial", eX, eY)
+                    end
+                end
+                if not firedType and swReady("NukeSpecial") then
+                    local eV, eX, eY = bestCluster(enemyPool)
+                    if eX and eV >= 8000 then
+                        tryFire("NukeSpecial", eX, eY)
+                    end
+                end
+                if not firedType and swReady("GeneticConverterSpecial") then
+                    local infPool = {}
+                    for _, e in ipairs(enemyPool) do
+                        if e.k == "infantry" then infPool[#infPool + 1] = e end
+                    end
+                    local eV, eX, eY = bestCluster(infPool)
+                    if eX and eV >= 1200 then
+                        tryFire("GeneticConverterSpecial", eX, eY)
+                    end
+                end
+                if not firedType and swReady("PsychicDominatorSpecial") then
+                    local mobPool = {}
+                    for _, e in ipairs(enemyPool) do
+                        if e.k == "unit" or e.k == "infantry" then
+                            mobPool[#mobPool + 1] = e
+                        end
+                    end
+                    local eV, eX, eY = bestCluster(mobPool)
+                    if eX and eV >= 3000 then
+                        tryFire("PsychicDominatorSpecial", eX, eY)
                     end
                 end
             end
@@ -1821,8 +2206,8 @@ local PD_MAX_PER_TYPE = 12    -- don't spam more than N of any one unit type
 -- army (8 MTNK) or the role has nothing to queue in the first live match.
 local UNIT_PLAN = {
     { role = "harvester", want = 3, types = { "HARV", "CMIN" } },
-    { role = "aa",        want = 2, types = { "HTK", "FV" } },
-    { role = "tank",      want = 10, types = { "MTNK", "HTNK" } },
+    { role = "aa",        want = 2, types = { "HTK", "FV", "YTNK" } },
+    { role = "tank",      want = 10, types = { "MTNK", "HTNK", "YTNK", "LTNK" } },
     { role = "harasser",  want = 4, types = { "FV" } },
 }
 
@@ -2736,6 +3121,14 @@ function SmartAI.Update(frame)
     -- unknown attack state means skip. Defender bookkeeping feeds
     -- isOfficerAssigned, so escort and rally below stand off defenders.
     if P.defense then
+    -- Superweapon buildings get a wider detection radius and a severity
+    -- bonus (step 1 of the SW program: build + guard; readiness/squad/
+    -- launch are later steps). Losing a SW building also loses the house's
+    -- strategic strike, so threats near one escalate faster.
+    local SW_TYPES = {
+        GAWEAT = true, GACSPH = true, NAMISL = true, NAIRON = true,
+        YAGNTC = true, YAPPET = true,
+    }
     for _, aiHouse in ipairs(aiHouses) do
         local P = paramsFor(aiHouse) -- per-house preset (Beta M1)
         if not P.intruderR then goto next_defense end -- easy preset: layer off
@@ -2764,7 +3157,9 @@ function SmartAI.Update(frame)
                     and not util.CIVIL_TYPES[u.t]
                     and DEFENSE_KINDS[u.k] and u.hasPos then
                     for _, b in ipairs(home) do
-                        if dist2(u.x, u.y, b.x, b.y) <= P.intruderR * P.intruderR then
+                        local lim2 = P.intruderR * P.intruderR
+                        if typeIn(SW_TYPES, b.t) then lim2 = lim2 * 2.25 end
+                        if dist2(u.x, u.y, b.x, b.y) <= lim2 then
                             intruders[#intruders + 1] = u
                             break
                         end
@@ -2817,6 +3212,15 @@ function SmartAI.Update(frame)
             local sevScore = 0.0
             for _, it in ipairs(intruders) do
                 sevScore = sevScore + intruderSev(it)
+                -- SW guard priority: a threat inside the widened SW radius
+                -- escalates the whole response one notch sooner.
+                for _, b in ipairs(home) do
+                    if typeIn(SW_TYPES, b.t)
+                        and dist2(it.x, it.y, b.x, b.y) <= P.intruderR * P.intruderR * 2.25 then
+                        sevScore = sevScore + 2.5
+                        break
+                    end
+                end
             end
             local sevLevel = "NORMAL"
             if sevScore < SEV_LOW_BELOW then sevLevel = "LOW"
