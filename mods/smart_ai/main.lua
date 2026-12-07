@@ -911,6 +911,10 @@ end
 -- assignment memory blocks the very rally the stand-down released the
 -- guards for, for one scan.
 local function isOfficerAssigned(id)
+    -- ATTACK DIRECTOR wave ownership (registry lives on the SmartAI
+    -- table: the main chunk already exhausts its 200-local budget).
+    local ah = SmartAI._attackHeld
+    if ah and ah[id] then return true end
     local gs = guardState[id]
     if gs and gs.threatened then return true end
     if defenseState[id] then return true end
@@ -2400,6 +2404,381 @@ end
 return { tick = productionDirectorTick, reset = function() pdState = {} end }
 end)()
 
+-- === ATTACK DIRECTOR ======================================================
+-- Adaptive attack waves: periodically scores the enemy base (combat
+-- units + defense buildings near its centroid, with a dominant-class
+-- profile) against the free own army. When own value clears the defense
+-- estimate by ATK_RATIO with a minimum army value, it drafts a
+-- counter-composition squad (per-class priority lists), gathers it at a
+-- staging point a quarter of the way to the enemy, then attacks the
+-- frontmost enemy building from staging. Vanilla trigger teams stay
+-- off; this replaces them.
+SmartAI.AttackDirector = (function()
+local atkState = {} -- house -> { lastEval, lastTick, op }
+SmartAI._attackHeld = SmartAI._attackHeld or {}
+local attackHeld = SmartAI._attackHeld -- shared with isOfficerAssigned
+local ATK_EVERY = 1800        -- launch evaluation cadence (frames)
+local ATK_TICK = 300          -- op progression cadence
+local ATK_RATIO = 1.15        -- own/defense value ratio required to launch
+local ATK_MIN_VALUE = 6000    -- minimum draftable army value
+local ATK_DESPERATE_QUIET = 15000 -- frames without a wave -> launch anyway
+local ATK_DESPERATE_MIN = 5000    -- minimum pool value for a desperate wave
+local ATK_MAX_UNITS = 14
+local ATK_DEF_R2 = 900        -- 30 cells around enemy centroid
+local ATK_GATHER_R2 = 144     -- 12 cells around staging point
+local ATK_GATHER_TIMEOUT = 2400
+local ATK_OP_TIMEOUT = 5400
+
+-- Counter-composition priorities per dominant enemy class (lower wins;
+-- unlisted types rank last, then by cost). FRACTION of enemy value in
+-- the defense estimate decides the profile, not a fixed script.
+local ATK_PRIORITY = {
+    armor = { APOC = 1, HTNK = 2, YTNK = 3, MTNK = 4, LTNK = 5 },
+    infantry = { YTNK = 1, FV = 2, HTK = 3, MTNK = 4, HTNK = 5, LTNK = 6, APOC = 7 },
+    air = { FV = 1, HTK = 2, YTNK = 3 },
+}
+
+local function atkIsEnemy(h, e)
+    if not e.oh or e.oh == h or not e.hasPos then return false end
+    -- Civilian tech buildings (CAOILD/CATEXS07/...) are neutral-owned
+    -- but slip past the house checks; waves shelled derricks mid-map
+    -- instead of the enemy base, and they dragged the centroid (live).
+    if e.t then
+        local key = e.t:match("%-(.+)$") or e.t
+        if key:sub(1, 2) == "CA" then return false end
+    end
+    if util.is_neutral_house(e.oh) then return false end
+    local okA, al = pcall(e.oh.IsAlliedWith, e.oh, h)
+    return not (okA and al == true)
+end
+
+local function atkRank(prio, e)
+    local key = e.t:match("%-(.+)$") or e.t
+    return prio[key] or 100
+end
+
+-- Hard holds an attack draft must never yank: hero-held units, active
+-- escorts, raid members, kicked miners, guards under actual threat.
+-- Plain defenseState/guardState standing assignments do NOT block: live
+-- log showed the whole standing army sat in defenseState, starving the
+-- pool after the first wave (only one launch per match). Idle defenders
+-- are exactly the draftable reserve; fighting units are excluded by the
+-- idle/marching condition itself.
+local function atkHardHeld(id)
+    if heroState[id] then return true end
+    if minerState[id] then return true end
+    local gs = guardState[id]
+    if gs and gs.threatened then return true end
+    for _, gst in pairs(garrisonState) do
+        if gst.ids then
+            for _, gid in ipairs(gst.ids) do
+                if gid == id then return true end
+            end
+        end
+    end
+    for _, st in pairs(escortState) do
+        if not st.standDown then
+            for _, gid in ipairs(st.guards) do
+                if gid == id then return true end
+            end
+        end
+    end
+    for _, rst in pairs(raidState) do
+        if rst.members then
+            for _, mid in ipairs(rst.members) do
+                if mid == id then return true end
+            end
+        end
+    end
+    return false
+end
+
+-- Wave ownership registry: held members are invisible to guard/defense
+-- layers via isOfficerAssigned. Without it, drafted defenders got
+-- re-tasked to Area Guard within a scan or two (live MOVE_DIVERGENCE)
+-- and never reached the staging point. Holding alone was not enough:
+-- the GUARD layer refreshes its EXISTING guardState entries every tick
+-- without consulting isOfficerAssigned (census showed drafted units
+-- never left the base cells). So drafting also clears the member's
+-- guard/defense assignments; attackHeld then blocks re-drafting.
+local function atkHold(op)
+    for _, id in ipairs(op.members) do
+        attackHeld[id] = true
+        guardState[id] = nil
+        defenseState[id] = nil
+    end
+end
+
+local function atkRelease(op)
+    for _, id in ipairs(op.members) do attackHeld[id] = nil end
+end
+
+-- Staging point must be a cell units can actually path to: nudge off
+-- building footprints (a stage cell under a structure gathers nobody).
+local function atkFreeCell(buildings, x, y)
+    for r = 0, 6 do
+        for dy = -r, r do
+            for dx = -r, r do
+                if math.max(math.abs(dx), math.abs(dy)) == r then
+                    local cx, cy = x + dx, y + dy
+                    local blocked = false
+                    for _, b in ipairs(buildings) do
+                        if b.hasPos and math.abs(b.x - cx) <= 1
+                            and math.abs(b.y - cy) <= 1 then
+                            blocked = true
+                            break
+                        end
+                    end
+                    if not blocked then return cx, cy end
+                end
+            end
+        end
+    end
+    return x, y
+end
+
+local function attackDirectorTick(frame, aiHouses, units, buildings)
+    for _, h in ipairs(aiHouses) do
+        if not surrendered[h] then
+            local st = atkState[h]
+            if not st then
+                st = { lastEval = frame - ATK_EVERY, lastTick = frame - ATK_TICK, op = nil }
+                atkState[h] = st
+            end
+            if frame - st.lastTick < ATK_TICK then goto next_atk end
+            st.lastTick = frame
+
+            local byId = {}
+            for _, e in ipairs(units) do byId[e.id] = e end
+            for _, e in ipairs(buildings) do byId[e.id] = e end
+
+            if st.op then
+                local op = st.op
+                local aliveMembers = {}
+                for _, id in ipairs(op.members) do
+                    if byId[id] then
+                        aliveMembers[#aliveMembers + 1] = id
+                    else
+                        attackHeld[id] = nil -- died under wave ownership
+                    end
+                end
+                op.members = aliveMembers
+
+                if op.phase == "gather" then
+                    local gathered = 0
+                    for _, id in ipairs(op.members) do
+                        local e = byId[id]
+                        if e and dist2(e.x, e.y, op.sx, op.sy) <= ATK_GATHER_R2 then
+                            gathered = gathered + 1
+                        end
+                    end
+                    local readyToGo = gathered >= math.max(1, math.floor(#op.members * 0.67))
+                        or frame - op.frame >= ATK_GATHER_TIMEOUT
+                    if not readyToGo then
+                        -- Re-issue every tick: any layer that overrode a
+                        -- march order last tick loses it again.
+                        for _, id in ipairs(op.members) do
+                            local e = byId[id]
+                            if e and e.hasPos
+                                and dist2(e.x, e.y, op.sx, op.sy) > ATK_GATHER_R2 then
+                                orderMoveTracked(e, op.sx, op.sy, "ATK_GATHER", frame)
+                            end
+                        end
+                    end
+                    if readyToGo and #op.members > 0 then
+                        -- Target: frontmost enemy building from the
+                        -- staging point (cost tiebreak). Targeting the
+                        -- priciest building sent waves across the whole
+                        -- enemy base to a far superweapon (live log).
+                        local tgt, tgtD2 = nil, nil
+                        for _, b in ipairs(buildings) do
+                            if atkIsEnemy(h, b) then
+                                local d = dist2(op.sx, op.sy, b.x, b.y)
+                                if not tgt or d < tgtD2
+                                    or (d == tgtD2 and (b.cost or 0) > (tgt.cost or 0)) then
+                                    tgt, tgtD2 = b, d
+                                end
+                            end
+                        end
+                        if tgt then
+                            local sent = 0
+                            for _, id in ipairs(op.members) do
+                                local e = byId[id]
+                                if e and orderAttack(e, tgt.u) then sent = sent + 1 end
+                            end
+                            op.phase = "attack"
+                            dlog("ATK_LAUNCH", frame, string.format(
+                                "house=%s target=%s at=%d,%d sent=%d/%d gathered=%d/%d",
+                                tostring(h:GetName()), tgt.t, tgt.x, tgt.y,
+                                sent, #op.members, gathered, #op.members))
+                        end
+                    end
+                end
+                if st.op and st.op.phase == "attack"
+                    and (#op.members < 2 or frame - op.frame >= ATK_OP_TIMEOUT) then
+                    atkRelease(op)
+                    st.op = nil
+                end
+                if st.op and st.op.phase == "gather" and #op.members == 0 then
+                    atkRelease(op)
+                    st.op = nil
+                end
+            elseif frame - st.lastEval >= ATK_EVERY then
+                st.lastEval = frame
+
+                -- Enemy base centroid (cost-weighted) and defense estimate.
+                local ex, ey, ew = 0, 0, 0
+                local enemyBldgs = {}
+                for _, b in ipairs(buildings) do
+                    if atkIsEnemy(h, b) then
+                        enemyBldgs[#enemyBldgs + 1] = b
+                        local w = (b.cost or 0) + 1
+                        ex, ey, ew = ex + b.x * w, ey + b.y * w, ew + w
+                    end
+                end
+
+                if ew > 0 then
+                    ex, ey = ex / ew, ey / ew
+
+                    local defValue, armorV, infV, airV = 0, 0, 0, 0
+                    for _, e in ipairs(units) do
+                        if atkIsEnemy(h, e)
+                            and dist2(e.x, e.y, ex, ey) <= ATK_DEF_R2 then
+                            local c = e.cost or 0
+                            defValue = defValue + c
+                            if e.k == "unit" then armorV = armorV + c
+                            elseif e.k == "infantry" then infV = infV + c
+                            elseif e.k == "aircraft" then airV = airV + c end
+                        end
+                    end
+                    for _, b in ipairs(enemyBldgs) do
+                        if typeIn(DEFENSE_TYPES, b.t)
+                            and dist2(b.x, b.y, ex, ey) <= ATK_DEF_R2 then
+                            defValue = defValue + (b.cost or 0)
+                        end
+                    end
+
+                    -- Draftable own pool: idle first, marching backfill;
+                    -- fighting/unknown, hard-held (hero/escort/raid) and
+                    -- SW-squad marches never yanked. Standing defenders
+                    -- (defenseState/guardState) ARE draftable when idle.
+                    local pool = {}
+                    local poolValue = 0
+                    -- Units standing on an own building's cell are inside
+                    -- a structure (garrisoned/stacked): MoveTo orders do
+                    -- not extract them for the gather march (live log:
+                    -- gathered=0/14 with the wave stacked on base cells).
+                    local ownCell = {}
+                    for _, b in ipairs(buildings) do
+                        if b.oh == h and b.hasPos then
+                            ownCell[b.x .. "," .. b.y] = true
+                        end
+                    end
+                    for _, e in ipairs(units) do
+                        local swMarch = moveTrack[e.id]
+                            and moveTrack[e.id].site == "SW_SQUAD"
+                        if e.oh == h and e.hasPos
+                            and (e.k == "unit" or e.k == "infantry")
+                            and not HARVESTER_TYPES[e.t] and not MCV_TYPES[e.t]
+                            and not atkHardHeld(e.id) and not swMarch
+                            and not ownCell[e.x .. "," .. e.y]
+                            and (e.idle or e.attacking == false) then
+                            pool[#pool + 1] = e
+                            poolValue = poolValue + (e.cost or 0)
+                        end
+                    end
+
+                    -- Launch pressure: the longer no wave has gone out,
+                    -- the lower the ratio bar (floor 0.85). After
+                    -- ATK_DESPERATE_QUIET frames a wave goes out with the
+                    -- best available pool regardless of ratio - live logs
+                    -- showed ratio-only launches stall forever when the
+                    -- enemy out-produces (own pool capped ~9000 value vs
+                    -- defense 15000+). Composition stays adaptive;
+                    -- desperation only removes the veto.
+                    local quiet = frame - (st.lastLaunch or 0)
+                    local ratio = ATK_RATIO
+                    if quiet > 6000 then
+                        ratio = math.max(0.85, ATK_RATIO - (quiet - 6000) / 45000)
+                    end
+                    local desperate = quiet >= ATK_DESPERATE_QUIET
+                        and poolValue >= ATK_DESPERATE_MIN
+                    dlog("ATK_EVAL", frame, string.format(
+                        "house=%s def=%d armor=%d inf=%d air=%d pool=%d poolVal=%d ratio=%.2f quiet=%d desperate=%s",
+                        tostring(h:GetName()), defValue, armorV, infV, airV,
+                        #pool, poolValue, ratio, quiet, tostring(desperate)))
+
+                    if desperate or (poolValue >= ATK_MIN_VALUE
+                        and poolValue >= defValue * ratio) then
+                        local dominant = "armor"
+                        if infV > armorV and infV >= airV then dominant = "infantry"
+                        elseif airV > armorV and airV > infV then dominant = "air" end
+                        local prio = ATK_PRIORITY[dominant]
+                        table.sort(pool, function(a, b)
+                            local ra, rb = atkRank(prio, a), atkRank(prio, b)
+                            if ra ~= rb then return ra < rb end
+                            if (a.cost or 0) ~= (b.cost or 0) then
+                                return (a.cost or 0) > (b.cost or 0)
+                            end
+                            return a.id < b.id
+                        end)
+
+                        local members, sentValue = {}, 0
+                        local need = defValue * 1.25
+                        for _, e in ipairs(pool) do
+                            if #members >= ATK_MAX_UNITS or sentValue >= need then break end
+                            members[#members + 1] = e.id
+                            sentValue = sentValue + (e.cost or 0)
+                        end
+
+                        if #members > 0 then
+                            -- Staging point: own centroid pulled 25% of the
+                            -- way toward the enemy centroid.
+                            local ox, oy, on = 0, 0, 0
+                            for _, b in ipairs(buildings) do
+                                if b.oh == h and b.hasPos then
+                                    ox, oy, on = ox + b.x, oy + b.y, on + 1
+                                end
+                            end
+                            local sx, sy
+                            if on > 0 then
+                                ox, oy = ox / on, oy / on
+                                sx = math.floor(ox + (ex - ox) * 0.25 + 0.5)
+                                sy = math.floor(oy + (ey - oy) * 0.25 + 0.5)
+                            else
+                                sx, sy = math.floor(ex + 0.5), math.floor(ey + 0.5)
+                            end
+                            sx, sy = atkFreeCell(buildings, sx, sy)
+                            local sent = 0
+                            for _, id in ipairs(members) do
+                                local e = byId[id]
+                                if e and orderMoveTracked(e, sx, sy, "ATK_GATHER", frame) then
+                                    sent = sent + 1
+                                end
+                            end
+                            st.op = { phase = "gather", frame = frame,
+                                members = members, sx = sx, sy = sy }
+                            atkHold(st.op)
+                            st.lastLaunch = frame
+                            dlog("ATK_GATHER", frame, string.format(
+                                "house=%s dominant=%s def=%d own=%d sent=%d/%d stage=%d,%d",
+                                tostring(h:GetName()), dominant, defValue,
+                                poolValue, sent, #members, sx, sy))
+                        end
+                    end
+                end
+            end
+            ::next_atk::
+        end
+    end
+end
+
+return { tick = attackDirectorTick, reset = function()
+    atkState = {}
+    for id in pairs(attackHeld) do attackHeld[id] = nil end
+end }
+end)()
+
 function SmartAI.Update(frame)
     local P = params()
     -- Match restart: frame counter went backwards (same pattern as
@@ -2410,6 +2789,7 @@ function SmartAI.Update(frame)
         guardReset(); officerReset(); diagLast = {}
         if SmartAI.BuildDirector then SmartAI.BuildDirector.reset() end
         if SmartAI.ProductionDirector then SmartAI.ProductionDirector.reset() end
+        if SmartAI.AttackDirector then SmartAI.AttackDirector.reset() end
     end
     guardLastFrame = frame
 
@@ -2490,6 +2870,10 @@ function SmartAI.Update(frame)
     -- PRODUCTION DIRECTOR: SmartAI owns AI unit production decisions. Same
     -- tick snapshot; the engine still builds and exits finished units.
     SmartAI.ProductionDirector.tick(frame, aiHouses, units, buildings)
+
+    -- ATTACK DIRECTOR: adaptive waves scored against the enemy base
+    -- defense estimate; same tick snapshot.
+    SmartAI.AttackDirector.tick(frame, aiHouses, units, buildings)
 
     -- M2-C2 ARBITER (tick-claim registry): ONE authority deciding which
     -- site owns a unit THIS tick. Priority = file order below (codified
