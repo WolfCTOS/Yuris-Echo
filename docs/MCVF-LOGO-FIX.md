@@ -117,7 +117,14 @@ Allied 4.1/63, Soviet 4.1/63, Yuri 10.8/63 (у ANIM.PAL бедная гамма 
 
 - `ANIM.PAL` берётся из ритейла: `ra2.mix` → вложенный `cache.mix` → запись
   `anim.pal` (768 байт, sha256 `341e85171041e7c8be53d5533d96a9bf86b402d9d67335713369354aaa5707af`).
-  В скрипте она встроена hex-строкой (`ANIM_PAL_HEX`).
+  В скрипте она встроена hex-строкой (`ANIM_PAL_HEX`); достать руками без скрипта:
+  открыть `ra2.mix` любым MIX-тулом с поддержкой формата (XCC Mixer это умеет),
+  либо алгоритмически — заголовок encrypted-микса: 80-байтовый RSA-блок на смещении 4
+  (две половины по 40 байт, little-endian вычет `c^65537 mod n` с публичным модулем
+  из Westwood `keys.ini`, первые 56 расшифрованных байт — ключ Blowfish),
+  далее Blowfish-ECB расшифровка индекса (count u16 + body_size u32, записи по 12 байт),
+  тело не шифруется. Константы (модуль RSA) публичны и есть в любом open-source
+  ридере Westwood-миксов со времён Tiberian Sun.
 - B-эффекты в rules: `[MCVF1BEFF] Animation.DrawOffset0=0,-50`,
   `[MCVF2BEFF]` и `[MCVF3BEFF]` — `0,-350` (клоны соответствующих MCVF-эффектов,
   меняется только `Animation=MCVF*` на `MCVF*B`); в каталоге `[AttachEffectTypes]`
