@@ -2,7 +2,7 @@
 
 - [LUAAPI-INTEGRATION-POSTMORTEM.md](LUAAPI-INTEGRATION-POSTMORTEM.md) — почему в YR пропадали надписи и падал скирмиш, как был найден рабочий путь запуска и чего НЕ делать при повторной интеграции LuaAPI.
 - [PAUSE-MENU-REPLACEMENT.md](PAUSE-MENU-REPLACEMENT.md) — замена фона меню паузы Allied/Soviet/Yuri артами из `expandmd07.mix`: рабочий путь через патч вложенных sidec в `cncnet.mix`, почему не сработали loose plain и `expandmd08`, и список «Don't» перед повторением.
-- [AIRFIELDS-AND-GUN-TURRET.md](AIRFIELDS-AND-GUN-TURRET.md) — фракционные аэродромы GAAIRC/NAAIRC/YAAIRF, истребитель BMIG и турель GAAGUN: почему общий GAAIRC не давался Советам (пререквизит PROC), как клонировать BPLN в производимый МиГ и почему без `Turret=yes` башня не видна.
+- [AIRFIELDS-AND-GUN-TURRET.md](AIRFIELDS-AND-GUN-TURRET.md) — per-faction airfields GAAIRC/NAAIRC/YAAIRF, BMIG fighter and GAAGUN turret: why the shared GAAIRC was unavailable to Soviets (PROC prerequisite), how to clone BPLN into a producible MiG, and why the turret stays invisible without `Turret=yes`.
 
 Коротко: рабочий путь — `YurisEcho.exe` / `RA2MD.exe` + `LMM.exe --attach=gamemd.exe`.
 Путь через `Syringe.exe` + `gamemd-spawn.exe` с Ares/Phobos даёт пустые строки интерфейса и конфликт хуков.

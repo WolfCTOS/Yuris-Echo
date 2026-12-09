@@ -1,205 +1,211 @@
 # Per-faction airfields and GAAGUN gun turret
 
-Дата: 2026-12-09.
-Цель: не повторять расследование. Ниже только проверенные в игре факты.
-Все шаги выполнялись скриптами в `scripts/` против локальной установки игры
-(`D:\Games\Red Alert 2 LuaAPI`); модели SHP берутся read-only из локального
-`expandmd07.mix` (его держит XCC Mixer — не записывать, пока он открыт).
+Date: 2026-12-09.
+Goal: do not repeat the investigation. Below are only facts verified in game.
+All steps were performed by scripts in `scripts/` against a local game
+install (`D:\Games\Red Alert 2 LuaAPI`); SHP models are taken read-only from
+the local `expandmd07.mix` (XCC Mixer holds it open — do not write to it
+while it is open).
 
-Кредиты авторов моделей обязательны:
-- GAAIRC 5x3 и GAAGUN — ремейк Quantum Ghost (в шапке пака: credit required);
-- NAAIRC — оригинал xuetianyi, 3D-ремейк Quantum Ghost (credit required;
-  в исходном паке также «без коммерческого использования и баттл-платформ»);
+Model author credits are mandatory:
+- GAAIRC 5x3 and GAAGUN — Quantum Ghost remake (pack header: credit required);
+- NAAIRC — xuetianyi original, Quantum Ghost 3D remake (credit required;
+  the source pack also states "no commercial use and no battle platforms");
 - YAAIRF — Made By Quantum Ghost (credit required).
 
 ---
 
-## 1. Итог (проверено в игре владельцем по каждой стороне)
+## 1. Result (verified in game by the owner for every side)
 
-| Сторона | Здание | Модель | Истребитель |
+| Side | Building | Model | Fighter |
 |---|---|---|---|
-| Альянс | `[GAAIRC]` | QuantumGhost 5x3 (`GGAIRC*`) | ORCA/BEAG как раньше |
-| Американцы | `[AMRADR]` | тот же GGAIRC-арт | как раньше |
-| Советы | `[NAAIRC]` | xuetianyi/QG 3x3 (`NGAIRC*`) | новый `[BMIG]` (клон BPLN) |
-| Юрий | `[YAAIRF]` | QuantumGhost 3x4 (`YGAIRF*`) | — (как было) |
-| Европейцы | `[GAAGUN]` | QuantumGhost турель 1x1 (`GGAGUN*`) | 120mm пушка (см. §5) |
+| Allied | `[GAAIRC]` | QuantumGhost 5x3 (`GGAIRC*`) | ORCA/BEAG as before |
+| Americans | `[AMRADR]` | same GGAIRC art | as before |
+| Soviets | `[NAAIRC]` | xuetianyi/QG 3x3 (`NGAIRC*`) | new `[BMIG]` (BPLN clone) |
+| Yuri | `[YAAIRF]` | QuantumGhost 3x4 (`YGAIRF*`) | — (unchanged) |
+| Europeans | `[GAAGUN]` | QuantumGhost 1x1 turret (`GGAGUN*`) | 120mm cannon (see §5) |
 
-До этой работы все три стороны строили общий `[GAAIRC]` с альянским
-названием и моделью, а Советы вообще не видели аэродрома в сайдбаре (см. §3).
+Before this work all three sides built the shared `[GAAIRC]` with the Allied
+name and model, and Soviets could not see an airfield in the sidebar at all
+(see §3).
 
-Порядок скриптов (каждый идемпотентен, есть `--dry-run`):
+Script order (each is idempotent and supports `--dry-run`):
 
 ```
 python -m pip install --target C:\Users\cynet\AppData\Local\Temp\opencode\ra2mix ra2mix
 $env:PYTHONPATH="C:\Users\cynet\AppData\Local\Temp\opencode\ra2mix"
-python scripts\replace_gairc_art.py          # GGAIRC 5x3: арт + loose + AircraftDockingDir
+python scripts\replace_gairc_art.py          # GGAIRC 5x3: art + loose + AircraftDockingDir
 python scripts\fix_gairc_prerequisite.py     # GAAIRC: GAREFN,GACNST -> PROC
-python scripts\add_bmig_fighter.py           # BMIG: клон BPLN, производимый МиГ Советов
-python scripts\add_naairc_building.py        # NAAIRC: советское здание + CSF + cameo
-python scripts\fix_naairc_docks_icon.py      # NAAIRC: 4 дока + иконка без белого фона
-python scripts\add_gaagun_building.py        # GAAGUN: турель европейцев (клон GAPILL)
-python scripts\fix_gaagun_turret_weapon.py   # GAAGUN: Turret=yes + 120mm вместо Vulcan2
-python scripts\add_yaairf_building.py        # YAAIRF: здание Юрия + cameo рендер из SHP
-python scripts\raise_mcvfb_icon.py           # MCVFB иконки над CY: -180 -> -200
+python scripts\add_bmig_fighter.py           # BMIG: BPLN clone, producible Soviet MiG
+python scripts\add_naairc_building.py        # NAAIRC: Soviet building + CSF + cameo
+python scripts\fix_naairc_docks_icon.py      # NAAIRC: 4 docks + icon without white bg
+python scripts\add_gaagun_building.py        # GAAGUN: European turret (GAPILL clone)
+python scripts\fix_gaagun_turret_weapon.py   # GAAGUN: Turret=yes + 120mm instead of Vulcan2
+python scripts\add_yaairf_building.py        # YAAIRF: Yuri building + cameo rendered from SHP
+python scripts\raise_mcvfb_icon.py           # MCVFB icons over CY: -180 -> -200
 ```
 
-Бэкапы каждого шага — `_backup_gairc_20261209\*.before-*` в папке игры.
-INI-близнецы (`artmd.ini`/`ART_CNCNET.INI`, `rulesmd.ini`/`RULES_CNCNET.INI`)
-скрипты держат байт-в-байт одинаковыми: spawner перезаписывает один другим
-при CnCNet-запуске, правка только одного файла в игре не сработает.
+Per-step backups live in `_backup_gairc_20261209\*.before-*` in the game folder.
+The scripts keep the INI twins (`artmd.ini`/`ART_CNCNET.INI`,
+`rulesmd.ini`/`RULES_CNCNET.INI`) byte-identical: the spawner overwrites one
+with the other on CnCNet launch, so editing only one file in game does nothing.
 
 ---
 
 ## 2. GAAIRC 5x3 (`replace_gairc_art.py`)
 
-Арт `[GAAIRC]` заменён на QuantumGhost-набор из заметки автора
-(`Image=GGAIRC`, `Foundation=5x3`, DockingOffset ±400, `Buildup=GGAIRCMK`,
-ActiveAnim A/B без Damaged-вариантов, `ActiveAnimThree` убран — файла `_C`
-у модели нет) + в rules добавлены `AircraftDockingDir0..3=224,160,32,96`
-из чата к паку. Loose `ggairc*.shp` в корень — байт-в-байт из микса
-(в этой установке часть SHP-путей движок берёт из loose, см. MCVF-фикс).
-`[AMRADR]` использует тот же арт через `Image=GAAIRC` в rules — американцы
-получили ту же модель 5x3, это следствие замены, а не отдельная правка.
+The `[GAAIRC]` art was replaced with the QuantumGhost set from the author's
+note (`Image=GGAIRC`, `Foundation=5x3`, DockingOffset ±400, `Buildup=GGAIRCMK`,
+ActiveAnim A/B without Damaged variants, `ActiveAnimThree` removed — the model
+has no `_C` file) plus `AircraftDockingDir0..3=224,160,32,96` in rules from the
+pack chat. Loose `ggairc*.shp` files in the game root are byte-identical to the
+mix entries (in this install the engine takes some SHP paths from loose files —
+see the MCVF fix). `[AMRADR]` uses the same art via `Image=GAAIRC` in rules —
+Americans received the same 5x3 model as a consequence of the replacement,
+not as a separate edit.
 
-## 3. Пререквизит аэродрома (`fix_gairc_prerequisite.py`) — корень «у Советов нет аэродрома»
+## 3. Airfield prerequisite (`fix_gairc_prerequisite.py`) — root cause of "Soviets have no airfield"
 
-`[GAAIRC] Prerequisite=GAREFN,GACNST` — литеральные теги Альянса (та же
-строка есть в стоковом Westwood rules). Категории пререквизитов заданы
-в `[General]` (`PrerequisiteProc=GAREFN,NAREFN,YAREFN` и т.д.),
-категории для CC там нет. В этой сборке (CnCNet rules + Phobos/Yuri's Echo)
-эквивалентность CC не срабатывает: Советы (`NAREFN/NACNST`) и Юрий
-(`YAREFN/YACNST`) условие не выполняли и аэродрома не видели, хотя
-`Owner=` их включал. Фикс: `Prerequisite=PROC` в `[GAAIRC]` и `[AMRADR]` —
-любой реф стороны удовлетворяет PROC, а CC пререквизит избыточен
-(реф сам требует CC).
+`[GAAIRC] Prerequisite=GAREFN,GACNST` uses literal Allied tags (the same line
+exists in stock Westwood rules). Prerequisite categories are defined in
+`[General]` (`PrerequisiteProc=GAREFN,NAREFN,YAREFN`, etc.); there is no CC
+category there. In this build (CnCNet rules + Phobos/Yuri's Echo) CC
+equivalence does not fire: Soviets (`NAREFN/NACNST`) and Yuri
+(`YAREFN/YACNST`) never satisfied the check and never saw the airfield,
+although `Owner=` included them. Fix: `Prerequisite=PROC` in `[GAAIRC]` and
+`[AMRADR]` — any side's refinery satisfies PROC, and the CC prerequisite is
+redundant (every refinery already requires its house CC).
 
-## 4. BMIG и советские/юринские аэродромы (`add_bmig_fighter.py`, `add_naairc_building.py`, `add_yaairf_building.py`)
+## 4. BMIG and the Soviet/Yuri airfields (`add_bmig_fighter.py`, `add_naairc_building.py`, `add_yaairf_building.py`)
 
-- «Истребители Бориса» — это `[BPLN]` Soviet MiG (`[BORIS] AirstrikeTeamType=BPLN`,
-  «MIGs called in by Boris»). BPLN — spawned-only пролётный юнита
-  (`Spawned=yes, Landable=no, TechLevel=-1`), производимым истребителем он
-  стать не может без нового типа. `[BMIG]` — клон BPLN с правками по образцу
-  производимого ORCA: `Prerequisite=RADAR`, `TechLevel=3`, `Cost=1200`,
-  `Landable=yes`, `Dock=GAAIRC,AMRADR` (+NAAIRC позже), `AirportBound=yes`,
-  `Owner=Russians,Confederation,Africans,Arabs` (советские дома), регистрация `13=BMIG` в конце
-  `[AircraftTypes]` и дописан в `[General] PadAircraft` (без этого
-  AirportBound-производство встаёт на 40% — ModEnc). Иконка — loose
-  `bmigicon.shp` (копия `bplnicon.shp` из `cameomd.mix`). Оригинальный BPLN
-  не тронут: Борис вызывает свои МиГи как раньше.
-- `[NAAIRC]` (Советы): клон GAAIRC с `Prerequisite=NAREFN,NACNST`,
-  `Owner=Russian...`, арт автора дословно (3x3, 2 дока), регистрация
-  `407=NAAIRC`, анимации `1078-1081`, добавлен в `PrerequisiteRadar`.
-  Из `[GAAIRC] Owner=` убраны советские дома, из `[BMIG] Dock=` добавлен NAAIRC.
-  Позже (`fix_naairc_docks_icon.py`): доков стало 4 (`DockingOffset2/3` по углам
-  плиты, `NumberOfDocks=4`, Dir2/3=32/96) — автор давал только 2 offset.
-- `[YAAIRF]` (Юрий): аналогично, клон с `Owner=YuriCountry`,
-  `Prerequisite=YACNST,PROC` (паттерн `[NAPSIS]`; у Юрия YAREFN как литеральный
-  пререквизит не используется — см. комментарий в стоке), `AIBasePlanningSide=2`,
-  регистрации `409=YAAIRF`, `1083=YAAIRF_A`. Из GAAIRC убран YuriCountry.
-  Иконки автора (0065.png) на диске не оказалось, а `cameo.png` в миксe на тот
-  момент принадлежал GAAGUN — поэтому YAAIRF-cameo отрендерена из самих SHP
-  (главный кадр + плита в canvas-координатах, палитра `uniturb.pal`).
-- Имена зданий в CSF: `Name:NAAIRC="Soviet Airfield"`, `Name:YAAIRF="Yuri Airfield"`
-  дописаны в `ra2md.csf` аппендом блока с инкрементом обоих счётчиков заголовка
-  (проверено парсером: blocks==strings==header, конец последнего блока == EOF
-  до и после). Альтернатива «переиспользовать чужой лейбл» хуже: риск переименовать
-  чужое здание на картах. Бэкап CSF обязателен: битый CSF = FATAL String Manager.
+- "Boris's fighters" are `[BPLN]` Soviet MiGs (`[BORIS] AirstrikeTeamType=BPLN`,
+  "MIGs called in by Boris"). BPLN is a spawned-only flyby unit
+  (`Spawned=yes, Landable=no, TechLevel=-1`) and cannot become a producible
+  fighter without a new type. `[BMIG]` is a BPLN clone adjusted following the
+  producible ORCA pattern: `Prerequisite=RADAR`, `TechLevel=3`, `Cost=1200`,
+  `Landable=yes`, `Dock=GAAIRC,AMRADR` (+NAAIRC later), `AirportBound=yes`,
+  `Owner=Russians,Confederation,Africans,Arabs` (Soviet houses), registered as
+  `13=BMIG` at the end of `[AircraftTypes]` and appended to `[General]
+  PadAircraft` (without it AirportBound production stalls at 40% — ModEnc).
+  Icon: loose `bmigicon.shp` (copy of `bplnicon.shp` from `cameomd.mix`).
+  The original BPLN is untouched: Boris still calls his MiGs as before.
+- `[NAAIRC]` (Soviets): GAAIRC clone with `Prerequisite=NAREFN,NACNST`,
+  `Owner=Russians,Confederation,Africans,Arabs`, author art verbatim
+  (3x3, 2 docks), registered `407=NAAIRC`, animations `1078-1081`, added to
+  `PrerequisiteRadar`. Soviet houses were removed from `[GAAIRC] Owner=`,
+  and NAAIRC was added to `[BMIG] Dock=`. Later (`fix_naairc_docks_icon.py`):
+  docks became 4 (`DockingOffset2/3` at the slab corners, `NumberOfDocks=4`,
+  Dir2/3=32/96) — the author supplied only 2 offsets.
+- `[YAAIRF]` (Yuri): likewise a clone with `Owner=YuriCountry`,
+  `Prerequisite=YACNST,PROC` (the `[NAPSIS]` Yuri pattern; YAREFN as a literal
+  prerequisite is not used for Yuri — see the stock comment),
+  `AIBasePlanningSide=2`, registered `409=YAAIRF`, `1083=YAAIRF_A`.
+  YuriCountry was removed from GAAIRC. The author's icon (0065.png) was not
+  found on disk and `cameo.png` in the mix at the time belonged to GAAGUN —
+  so the YAAIRF cameo was rendered from the SHPs themselves (main frame +
+  slab composited in canvas coordinates, `uniturb.pal` palette).
+- Building names in CSF: `Name:NAAIRC="Soviet Airfield"` and
+  `Name:YAAIRF="Yuri Airfield"` were appended to `ra2md.csf` as new LBL blocks
+  with both header counters incremented (verified by parser:
+  blocks==strings==header counters, last block ends exactly at EOF, before
+  and after). Reusing somebody else's label would be worse: risk of renaming
+  somebody else's building on maps. A CSF backup is mandatory: a corrupt CSF
+  means FATAL String Manager at game start.
 
 ## 5. GAAGUN (`add_gaagun_building.py`, `fix_gaagun_turret_weapon.py`)
 
-Новое здание турели 1x1 только для европейцев (`Owner=British,French,Germans`).
-Статы клонированы с `[GAPILL]` (TL1, 500$, Vulcan2, `Prerequisite=BARRACKS,GACNST`),
-арт и TurretAnim-ключи — дословно из заметки автора. Регистрации `408=GAAGUN`,
-`1082=GAAGUNTUR`. CameoPCX добавлен от себя (в заметке его нет) —
-без него иконки в сайдбаре не было бы; конвертация как у NAAIRC
-(кроп прозрачности, чёрный фон, 60x48).
+A new 1x1 turret building for Europeans only (`Owner=British,French,Germans`).
+Stats were cloned from `[GAPILL]` (TL1, $500, Vulcan2,
+`Prerequisite=BARRACKS,GACNST`); art and TurretAnim keys are verbatim from the
+author's note. Registrations `408=GAAGUN`, `1082=GAAGUNTUR`. CameoPCX was added
+by us (absent in the note) — without it there would be no sidebar icon;
+conversion follows the NAAIRC method (alpha crop, black background, 60x48).
 
-Два дефекта выявились только в игре:
+Two defects surfaced only in game:
 
-1. **Башня не видна.** В клоне GAPILL осталась закомментированная
-   `;Turret=yes` — у рабочих турелей (`GTGCAN`, `YAGGUN`) она активна.
-   Без `Turret=yes` движок SHP-турель не рисует и не вращает.
-2. **«Пиф-пиф» вместо пушки.** `Vulcan2` — скорострельный миниган от GAPILL.
-   Заменён на существующий `[120mm]` (Damage=90, ROF=65, Range=5.75,
-   `Report=RhinoTankAttack`) + `ElitePrimary=120mmE`. Новых оружий не изобретали.
+1. **The turret was invisible.** The GAPILL clone kept its commented-out
+   `;Turret=yes` — working turrets (`GTGCAN`, `YAGGUN`) have it active.
+   Without `Turret=yes` the engine neither draws nor rotates an SHP turret.
+2. **"Pif-pif" instead of a cannon.** `Vulcan2` is GAPILL's rapid minigun.
+   Replaced with the existing `[120mm]` (Damage=90, ROF=65, Range=5.75,
+   `Report=RhinoTankAttack`) + `ElitePrimary=120mmE`. No new weapon invented.
 
-Открытый вопрос баланса: статы GAPILL (500$/TL1) с 120мм пушкой — турель
-сильна за свои деньги; цена/тир при желании крутятся одной цифрой в `[GAAGUN]`.
+Open balance question: GAPILL stats ($500/TL1) with a 120mm cannon make the
+turret strong for its price; cost/tech tier are one-number tweaks in `[GAAGUN]`.
 
-## 6. Иконки над развёрнутыми MCV (`raise_mcvfb_icon.py`)
+## 6. Icons over deployed MCVs (`raise_mcvfb_icon.py`)
 
-Поднята только плавающая иконка над развёрнутым CY: `[MCVF1B/2B/3B]
-YDrawOffset=-180 -> -200`. Неразвёрнутые MCV (`[MCVF*]`, -140) и нижний
-логотип у основания (`[MCVB*]`, живёт только frame_y в SHP) не тронуты —
-одни и те же `1-/2-/3-.shp` обслуживают все три роли, поэтому подъём
-нижнего логотипа без компенсирующих правок утянул бы остальные
-(подробно — `docs/MCVF-LOGO-FIX.md` в папке игры, Don't №3-5).
-Правила для attach-иконок: работает только art `YDrawOffset`,
-rules `Animation.DrawOffset` на высоту не влияет.
+Only the floating icon over a deployed CY was raised: `[MCVF1B/2B/3B]
+YDrawOffset=-180 -> -200`. Undeployed MCVs (`[MCVF*]`, -140) and the base
+slot logo (`[MCVB*]`, driven only by SHP frame_y) are untouched — the same
+`1-/2-/3-.shp` files serve all three roles, so raising the base logo without
+compensating edits would drag the others along (details in the game folder's
+`docs/MCVF-LOGO-FIX.md`, Don't #3-5). Rules for attach icons: only art
+`YDrawOffset` works; rules `Animation.DrawOffset` does not affect height.
 
 ---
 
 ## Don't:
 
-1. **Don't писать в `expandmd07.mix`, пока его держит XCC Mixer**
-   (проверять `psutil … open_files()`; XCC держал микс целыми сессиями).
-   Все скрипты читают микс read-only и кладут loose-копии в корень;
-   loose и микс при этом обязаны совпадать по арту — расхождение
-   фиксится только после закрытия XCC.
-2. **Don't верить имени файла как указателю фракции/стороны.**
-   Plain `bkgdlg.shp` в expandmd07 оказался советским артом;
-   декодируй SHP в PNG и смотри картинку (см. PAUSE-MENU-REPLACEMENT.md).
-3. **Don't делать общий пререквизит литеральными тегами одной стороны**
-   (`GAREFN,GACNST` для всех). Для общих зданий — категория (`PROC`);
-   категории для CC в `[General]` нет. Для дом-специфичных зданий наоборот
-   литералы (`NAREFN,NACNST`) — это и есть фильтр сайдбара по домам
-   (паттерн NARADR/NAPSIS: Owner там у всех, доступ даёт пререквизит).
-4. **Don't клонировать spawned-юнита в производимые без правок минимума:**
+1. **Don't write to `expandmd07.mix` while XCC Mixer holds it open**
+   (check with `psutil … open_files()`; XCC held the mix for whole sessions).
+   All scripts read the mix read-only and put loose copies in the game root;
+   loose and mix must agree on art — divergence is fixed only after XCC closes.
+2. **Don't trust a filename as a faction/side indicator.**
+   Plain `bkgdlg.shp` in expandmd07 turned out to be Soviet art;
+   decode the SHP to PNG and look at the picture (see PAUSE-MENU-REPLACEMENT.md).
+3. **Don't make a shared prerequisite out of one side's literal tags**
+   (`GAREFN,GACNST` for everyone). Shared buildings take a category (`PROC`);
+   there is no CC category in `[General]`. House-specific buildings conversely
+   take literals (`NAREFN,NACNST`) — that is exactly the per-house sidebar
+   filter (NARADR/NAPSIS pattern: Owner lists everyone, the prerequisite gates access).
+4. **Don't clone a spawned unit into a producible one without the minimum set:**
    `Spawned`/`Selectable`/`Landable`/`TechLevel`/`Dock`/`AirportBound`,
-   регистрация в `[AircraftTypes]` в конец списка (сдвиг индексов ломает
-   триггеры — комментарий в самом rules), запись в `[General] PadAircraft`,
-   иконка `*icon.shp` loose (иначе пустой слот в сайдбаре).
-5. **Don't забывать близнецов:** `artmd.ini`/`ART_CNCNET.INI` и
-   `rulesmd.ini`/`RULES_CNCNET.INI` обязаны оставаться байт-в-байт
-   одинаковыми — spawner при CnCNet-запуске перезаписывает один файл другим.
-   Скрипты это проверяют ассертом до правки.
-6. **Don't дописывать CSF наугад.** Сначала парсером сверить инварианты
-   (счётчики заголовка == число блоков == число строк, последний блок
-   кончается ровно в EOF), бэкап обязателен, после аппенда — перепарс.
-   Битый CSF = FATAL String Manager при старте игры.
-7. **Don't включать башню без `Turret=yes`.** Закомментированная строка
-   от донора-клона — тихий дефект: здание есть, башни нет, ошибок нет.
-   Сверять с рабочими турелями (`GTGCAN`/`YAGGUN`), а не с донором.
-8. **Don't заменять оружие «по звуку похоже» через Vulcan-семейство.**
-   Для одиночного тяжёлого выстрела брать существующее `[120mm]`
-   (+`[120mmE]` на элиту) — новое оружие = новый баланс и новые звуки/проектайлы.
-9. **Don't конвертировать cameo через `convert("RGB")` с прозрачного PNG:**
-   прозрачность станет белой (иконка на белом в сайдбаре). Правильно:
-   кроп по альфе → композит на чёрный → паддинг → fit 60x48 → PCX.
-   И не забывать, что `cameo.png` в миксe в каждый момент принадлежит
-   только последней загруженной модели — рендер из SHP надёжнее, когда
-   авторской иконки на диске нет.
-10. **Don't пушить в репозиторий игровые INI/CSF-снапшоты.** Они отстают
-    от игровой установки на массу несвязанной мод-работы; источником правды
-    являются скрипты (детерминированно пересобирают INI из локальной установки
-    и `expandmd07.mix`), а не копия файлов. Бинарный `cncnet.mix` и сам
-    `expandmd07.mix` в репозиторий не кладутся по той же причине.
-11. **Don't запускать скрипты поверх чужих незакоммиченных правок.**
-    Все скрипты: инвариант близнецов до правки, бэкап в
-    `_backup_gairc_20261209\*.before-<шаг>`, идемпотентность по содержимому
-    (не по sha: CnCNet-обновления законно меняют стоковые sha).
+   registration at the end of `[AircraftTypes]` (shifting indices breaks
+   triggers — comment in rules itself), an entry in `[General] PadAircraft`,
+   and a loose `*icon.shp` (otherwise an empty sidebar slot).
+5. **Don't forget the twins:** `artmd.ini`/`ART_CNCNET.INI` and
+   `rulesmd.ini`/`RULES_CNCNET.INI` must stay byte-identical — the spawner
+   overwrites one file with the other on CnCNet launch. Scripts assert this
+   before editing.
+6. **Don't append to CSF by guesswork.** First verify invariants with a parser
+   (header counters == block count == string count, last block ends exactly
+   at EOF), back up, re-parse after appending. A corrupt CSF means
+   FATAL String Manager at game start.
+7. **Don't enable a turret without `Turret=yes`.** A commented-out line inherited
+   from the donor clone is a silent defect: building exists, turret does not,
+   no errors. Compare against working turrets (`GTGCAN`/`YAGGUN`), not the donor.
+8. **Don't replace a weapon "by similar sound" through the Vulcan family.**
+   For a single heavy shot take the existing `[120mm]` (+`[120mmE]` for elite) —
+   a new weapon means new balance plus new sounds/projectiles.
+9. **Don't convert cameo via `convert("RGB")` from a transparent PNG:**
+   transparency becomes white (white-background icon in the sidebar). Correct:
+   alpha crop -> composite on black -> padding -> fit 60x48 -> PCX.
+   Also remember `cameo.png` in the mix at any moment belongs only to the most
+   recently added model — rendering from SHP is more reliable when the author's
+   icon file is not on disk.
+10. **Don't push game INI/CSF snapshots into the repository.** They lag the game
+    install by a mass of unrelated mod work; the scripts are the source of truth
+    (they deterministically rebuild INI from the local install and
+    `expandmd07.mix`), not file copies. Binary `cncnet.mix` and `expandmd07.mix`
+    itself stay out of the repository for the same reason.
+11. **Don't run scripts on top of someone else's uncommitted edits.**
+    Every script: twin invariant before editing, backup to
+    `_backup_gairc_20261209\*.before-<step>`, idempotency by content
+    (not by sha: CnCNet updates legitimately change stock shas).
 
-## 7. Файлы и откат
+## 7. Files and rollback
 
-- Скрипты: `scripts/replace_gairc_art.py`, `fix_gairc_prerequisite.py`,
+- Scripts: `scripts/replace_gairc_art.py`, `fix_gairc_prerequisite.py`,
   `add_bmig_fighter.py`, `add_naairc_building.py`, `fix_naairc_docks_icon.py`,
   `add_gaagun_building.py`, `fix_gaagun_turret_weapon.py`,
-  `add_yaairf_building.py`, `raise_mcvfb_icon.py` (все с `--dry-run`).
-- Loose в корне игры после всех шагов: `ggairc*.shp`, `ngairc*.shp`,
+  `add_yaairf_building.py`, `raise_mcvfb_icon.py` (all support `--dry-run`).
+- Loose files in the game root after all steps: `ggairc*.shp`, `ngairc*.shp`,
   `ygairf*.shp`, `ggagun*.shp`, `naairc.pcx`, `yaairf.pcx`, `ggagun.pcx`,
-  `bmigicon.shp` + более ранние паузы (`bkgdlgy*` и т.д. — см. PAUSE-MENU-REPLACEMENT.md).
-- Откат любого шага: вернуть соответствующий `*.before-<шаг>` из
-  `_backup_gairc_20261209\` (INI/CSF/smart_ai) и удалить его loose-файлы.
-- В репозиторий этим коммитом пушатся только этот документ и скрипты
-  (см. Don't №10); `expandmd07.mix` с моделями — локальный файл установки,
-  без него скрипты честно упадут с «missing in expandmd07.mix».
+  `bmigicon.shp`, plus the earlier pause-menu files (`bkgdlgy*` etc. — see
+  PAUSE-MENU-REPLACEMENT.md).
+- Rollback of any step: restore the matching `*.before-<step>` from
+  `_backup_gairc_20261209\` (INI/CSF/smart_ai) and delete that step's loose files.
+- This commit pushes only this document and the scripts into the repository
+  (see Don't #10); `expandmd07.mix` with the models is a local install file —
+  without it the scripts fail honestly with "missing in expandmd07.mix".
