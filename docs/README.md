@@ -1,6 +1,7 @@
 # Docs
 
 - [LUAAPI-INTEGRATION-POSTMORTEM.md](LUAAPI-INTEGRATION-POSTMORTEM.md) — почему в YR пропадали надписи и падал скирмиш, как был найден рабочий путь запуска и чего НЕ делать при повторной интеграции LuaAPI.
+- [PAUSE-MENU-REPLACEMENT.md](PAUSE-MENU-REPLACEMENT.md) — замена фона меню паузы Allied/Soviet/Yuri артами из `expandmd07.mix`: рабочий путь через патч вложенных sidec в `cncnet.mix`, почему не сработали loose plain и `expandmd08`, и список «Don't» перед повторением.
 
 Коротко: рабочий путь — `YurisEcho.exe` / `RA2MD.exe` + `LMM.exe --attach=gamemd.exe`.
 Путь через `Syringe.exe` + `gamemd-spawn.exe` с Ares/Phobos даёт пустые строки интерфейса и конфликт хуков.
