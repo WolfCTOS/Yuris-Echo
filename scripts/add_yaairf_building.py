@@ -42,7 +42,7 @@ ART_FILES = ["artmd.ini", "ART_CNCNET.INI"]
 RULES_FILES = ["rulesmd.ini", "RULES_CNCNET.INI"]
 LOOSE_SHP = ["ygairf.shp", "ygairf_a.shp", "ygairfbb.shp", "ygairfmk.shp"]
 SMARTAI = os.path.join(ROOT, "mods", "smart_ai", "main.lua")
-CREDIT = "; Yuri Airfield [YAAIRF] - Made By Quantum Ghost (credit required per author)"
+CREDIT = "; Yuri Airfield - Credits to 4SG for some materials; Made By Quantum Ghost"
 
 ART_SECTIONS = {
     "YAAIRF": [

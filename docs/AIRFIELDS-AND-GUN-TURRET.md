@@ -7,11 +7,15 @@ install (`D:\Games\Red Alert 2 LuaAPI`); SHP models are taken read-only from
 the local `expandmd07.mix` (XCC Mixer holds it open — do not write to it
 while it is open).
 
-Model author credits are mandatory:
-- GAAIRC 5x3 and GAAGUN — Quantum Ghost remake (pack header: credit required);
-- NAAIRC — xuetianyi original, Quantum Ghost 3D remake (credit required;
-  the source pack also states "no commercial use and no battle platforms");
-- YAAIRF — Made By Quantum Ghost (credit required).
+Model author credits are mandatory (final per-building lines as installed
+in INI comments; see SWSIDEBAR-GAPOWRB-AND-RENAMES.md for the full list):
+- GAAIRC (Allied Airfield) — original model: DD_DiamondDog and 断罪之翼;
+  remake: QuantumGhost;
+- NAAIRC (Soviet Airfield) — original model: @Catlovers (xuetianyi in the
+  source pack header); remake: QuantumGhost. The source pack also states
+  "no commercial use and no battle platforms";
+- YAAIRF (Yuri Airfield) — materials: 4SG; Made By Quantum Ghost;
+- GAAGUN — QuantumGhost (Mod Haven, Discord).
 
 ---
 

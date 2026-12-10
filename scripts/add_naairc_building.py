@@ -44,7 +44,7 @@ LOOSE_SHP = ["ngairc.shp", "ngairc_a.shp", "ngairc_b.shp", "ngairc_c.shp",
              "ngairc_d.shp", "ngaircbb.shp", "ngaircmk.shp"]
 SMARTAI = os.path.join(ROOT, "mods", "smart_ai", "main.lua")
 
-CREDIT = "; Soviet Airfield [NAAIRC] - Original Model: xuetianyi, 3D Remake: Quantum Ghost (credit required per author)"
+CREDIT = "; Soviet Airfield - Please credit to @Catlovers (xuetianyi) for original model and QuantumGhost for remake"
 
 ART_SECTIONS = {
     "NAAIRC": [
