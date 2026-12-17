@@ -1,160 +1,160 @@
-# UnitGuides — интерактивные мини-гайды по юнитам
+# UnitGuides — interactive unit mini-guides
 
-Практическое руководство по устройству, сборке, настройке и диагностике плагина `UnitGuides.dll` для Yuri's Echo (Ares + Phobos + LuaAPI на `gamemd.exe` 1.001).
+A practical guide to the design, build, configuration, and troubleshooting of the `UnitGuides.dll` plugin for Yuri's Echo (Ares + Phobos + LuaAPI on `gamemd.exe` 1.001).
 
-Документ фиксирует весь опыт разработки: архитектуру, проверенные адреса и хуки, загрузку через Syringe, добавление новых гайдов и реальные грабли, на которые мы наступали.
+This document records everything we learned during development: the architecture, verified addresses and hooks, loading through Syringe, adding new guides, and the real pitfalls we hit.
 
 ---
 
-## 1. Обзор и архитектура
+## 1. Overview and architecture
 
-`UnitGuides.dll` — отдельный Syringe-плагин (x86, статический CRT). Он не заменяет и не патчит `LuaAPI.dll`; оба плагина живут в одном процессе игры независимо.
+`UnitGuides.dll` is a standalone Syringe plugin (x86, static CRT). It does not replace or patch `LuaAPI.dll`; both plugins live in the same game process independently.
 
-### Схема работы
+### How it works
 
 ```
-Игрок заказывает юнита (клик по иконке в сайдбаре)
+The player orders a unit (clicks an icon in the sidebar)
         │
         ▼
-HouseClass::Begin_Production (хук MinHook)
-        │  фильтр: PlayerPtr == this, Session.Type == GAME_NORMAL/GAME_SKIRMISH,
-        │          RTTI типа — пехота / техника / авиация, resume == false
+HouseClass::Begin_Production (MinHook hook)
+        │  filter: PlayerPtr == this, Session.Type == GAME_NORMAL/GAME_SKIRMISH,
+        │          type RTTI — infantry / unit / aircraft, resume == false
         ▼
 GuideOnOrder()
-        │  Fetch_Techno_Type(rtti, id) → ID типа (например, E1)
-        │  поиск секции в UnitGuides.ini ([Guides] E1=GI → [GI])
+        │  Fetch_Techno_Type(rtti, id) → type ID (for example, E1)
+        │  find the section in UnitGuides.ini ([Guides] E1=GI → [GI])
         ▼
-Подсказка в игровом чате: «Вы заказали GI, нажмите Alt для гайда»
-(MessageListClass / FUN_00730A90, время жизни — MessageTimeout)
+Hint in game chat: "You ordered GI, press Alt for the guide"
+(MessageListClass / FUN_00730A90, lifetime — MessageTimeout)
         │
         ▼
-Игрок нажимает Alt (VK_MENU)
-        │  ловится двумя путями:
-        │   • Keyboard_Process (события клавиатуры движка, 0x12/0xA4/0xA5)
-        │   • GuideOnRenderTick (edge-детект GetAsyncKeyState, нужен на паузе
-        │     и для системной клавиши Alt, которая может не дойти до буфера)
+The player presses Alt (VK_MENU)
+        │  caught in two ways:
+        │   • Keyboard_Process (engine keyboard events, 0x12/0xA4/0xA5)
+        │   • GuideOnRenderTick (edge detection with GetAsyncKeyState, needed while paused
+        │     and for the system Alt key, which may not reach the buffer)
         ▼
 GuideOpen()
-        │  Hold_Scenario(0) — бессрочная заморозка симуляции (HoldCount++)
-        │  WIC один раз декодирует все кадры GIF в буфер формата поверхности
-        │  OverlaySet() — окно становится активным
+        │  Hold_Scenario(0) — freeze simulation indefinitely (HoldCount++)
+        │  WIC decodes all GIF frames once into a surface-format buffer
+        │  OverlaySet() — the window becomes active
         ▼
-GScreenClass::Blit_Display (хук MinHook)
+GScreenClass::Blit_Display (MinHook hook)
         │  OverlayDraw(LogicalSurface):
-        │   • затемнение всего экрана
-        │   • блит заранее отрендеренной GDI-панели (рамка + заголовок + текст + подсказка)
-        │   • блит текущего кадра GIF по времени (зациклено)
-        │  затем оригинальный Blit_Display
+        │   • darken the whole screen
+        │   • blit the pre-rendered GDI panel (frame + title + text + hint)
+        │   • blit the current GIF frame by time (looped)
+        │  then the original Blit_Display
         ▼
-Повторный Alt
+Alt pressed again
         │  GuideClose(): ClearKeyboard(), Release_Scenario(),
-        │  OverlayClear(), освобождение буфера GIF,
-        │  Flag_To_Redraw(GS_REDRAW_ALL) — убрать след окна
+        │  OverlayClear(), free the GIF buffer,
+        │  Flag_To_Redraw(GS_REDRAW_ALL) — remove the window trace
         ▼
-Игра продолжается
+The game continues
 ```
 
-### Ключевые решения
+### Key decisions
 
-- **Рисование внутри движка**, без отдельного Win32-окна и без DirectDraw-оверлея: оверлей пишется прямо в буфер `LogicalSurface` перед штатным блитом кадра на экран.
-- **Текст — через Win32 GDI**, а не через `BitFont` движка: в английской сборке RA2/YR в `BitFont` нет кириллических глифов (см. раздел 5).
-- **GIF — через WIC** (`windowscodecs`): все кадры декодируются один раз при открытии и сразу конвертируются в формат пикселей поверхности (16-bit hicolor или 32-bit BGRA). В кадре только копирование готового буфера.
-- **Пауза — `Hold_Scenario(0)` / `Release_Scenario()`**, а не `Pause_Scenario()` (это пауза ESC-меню с остановкой звука).
-- **Только одиночные режимы**: `GAME_NORMAL` (кампания) и `GAME_SKIRMISH`, локальный игрок `PlayerPtr == this`.
+- **Drawing inside the engine**, with no separate Win32 window and no DirectDraw overlay: the overlay is drawn directly into the `LogicalSurface` buffer before the engine blits the frame to the screen.
+- **Text through Win32 GDI**, not the engine `BitFont`: the English RA2/YR build has no Cyrillic glyphs in `BitFont` (see section 5).
+- **GIF through WIC** (`windowscodecs`): all frames are decoded once on open and immediately converted to the surface pixel format (16-bit hicolor or 32-bit BGRA). A frame only copies the ready buffer.
+- **Pause through `Hold_Scenario(0)` / `Release_Scenario()`**, not `Pause_Scenario()` (that is the ESC menu pause, which stops sound).
+- **Single-player modes only**: `GAME_NORMAL` (campaign) and `GAME_SKIRMISH`, local player `PlayerPtr == this`.
 
-### Файлы плагина
+### Plugin files
 
-| Файл | Назначение |
+| File | Purpose |
 |---|---|
-| `UnitGuides/src/dllmain.cpp` | `DllMain`, `SyringeHandshake`, якорь `.syhks00`, запуск `Bootstrap` в рабочем потоке |
-| `UnitGuides/src/hooks.cpp` | MinHook, проверка сигнатур, детуры `Begin_Production`, `Keyboard_Process`, `Render`, `Blit_Display` |
-| `UnitGuides/src/game.cpp/.h` | Адреса, обёртки над `PlayerPtr`, `Session`, `GameInFocus`, `Fetch_Techno_Type`, `Hold/Release_Scenario`, `Flag_To_Redraw`, `LogicalSurface` |
-| `UnitGuides/src/config.cpp/.h` | Чтение `UnitGuides.ini`: `Enabled`, `GuideKey`, `MessageTimeout` |
-| `UnitGuides/src/guide.cpp/.h` | Загрузка гайдов, состояние подсказки/окна, обработка клавиш, пауза, GIF-буфер |
-| `UnitGuides/src/overlay.cpp/.h` | Формат поверхности, раскладка окна, GDI-рендер текста, кеш панели, блит панели и GIF |
-| `UnitGuides/src/gif.cpp` | WIC-декодер GIF (все кадры, disposal, задержки, прозрачность) |
-| `UnitGuides/src/log.cpp/.h` | Лог `UnitGuides.log` рядом с DLL |
-| `UnitGuides/UnitGuides.ini` | Шаблон конфига (копируется рядом с DLL при сборке) |
-| `UnitGuides/CMakeLists.txt`, `UnitGuides/build.bat` | Сборка x86 Release, линковка `minhook user32 gdi32 windowscodecs ole32` |
+| `UnitGuides/src/dllmain.cpp` | `DllMain`, `SyringeHandshake`, `.syhks00` anchor, starts `Bootstrap` in a worker thread |
+| `UnitGuides/src/hooks.cpp` | MinHook, signature checks, detours for `Begin_Production`, `Keyboard_Process`, `Render`, `Blit_Display` |
+| `UnitGuides/src/game.cpp/.h` | Addresses, wrappers over `PlayerPtr`, `Session`, `GameInFocus`, `Fetch_Techno_Type`, `Hold/Release_Scenario`, `Flag_To_Redraw`, `LogicalSurface` |
+| `UnitGuides/src/config.cpp/.h` | Reads `UnitGuides.ini`: `Enabled`, `GuideKey`, `MessageTimeout` |
+| `UnitGuides/src/guide.cpp/.h` | Loads guides, manages hint/window state, keyboard input, pause, GIF buffer |
+| `UnitGuides/src/overlay.cpp/.h` | Surface format, window layout, GDI text rendering, panel cache, panel and GIF blit |
+| `UnitGuides/src/gif.cpp` | WIC GIF decoder (all frames, disposal, delays, transparency) |
+| `UnitGuides/src/log.cpp/.h` | Log file `UnitGuides.log` next to the DLL |
+| `UnitGuides/UnitGuides.ini` | Config template (copied next to the DLL during the build) |
+| `UnitGuides/CMakeLists.txt`, `UnitGuides/build.bat` | x86 Release build, links `minhook user32 gdi32 windowscodecs ole32` |
 
 ---
 
-## 2. Карта адресов и хуков из `ra2-decomp`
+## 2. Address and hook map from `ra2-decomp`
 
-Все адреса — абсолютные виртуальные для `gamemd.exe` 1.001 с базой образа `0x00400000` (проверено по `ra2-decomp`, коммит `3e715a8`). В коде используется `A(addr)` с перебазированием от фактической базы модуля.
+All addresses are absolute virtual addresses for `gamemd.exe` 1.001 with image base `0x00400000` (verified against `ra2-decomp`, commit `3e715a8`). The code uses `A(addr)` to rebase from the actual module base.
 
-### Хуки MinHook
+### MinHook hooks
 
-| Функция | Адрес | Соглашение | Сигнатура (проверяемая) | Роль |
+| Function | Address | Calling convention | Signature (checked) | Role |
 |---|---|---|---|---|
-| `HouseClass::Begin_Production` | `0x004FA350` | `__thiscall` (`this` в `ECX`, аргументы в стеке: `rttiType`, `id`, `naval`, `resume`) | 13 байт: `83 EC 14 53 55 8B 6C 24 24 56 57 8B F9` | Заказ юнита → `GuideOnOrder` |
-| `Keyboard_Process` | `0x0055DEE0` | `__fastcall` (`input` в `ECX`) | 13 байт: `83 EC 08 53 55 56 8B E9 E8 33 05 00 00` | Перехват хоткея до обработчика движка (Scatter и т.п.) |
-| `GScreenClass::Render` | `0x004F4480` | `__thiscall` (`this` в `ECX`) | `83 EC 08 A1 1C 73 88 00 55 8B 2D 14 73 88 00 56 8B F1` | Опрос хоткея на паузе и edge-детект `Alt`; запоминает `self` для `Flag_To_Redraw` |
-| `GScreenClass::Blit_Display` | `0x004F45B0` | `__thiscall` (`this` в `ECX`) | `A0 F0 0D 8A 00 81 EC C0 00 00 00 84 C0` | Рисование оверлея на `LogicalSurface` перед выводом кадра на экран |
+| `HouseClass::Begin_Production` | `0x004FA350` | `__thiscall` (`this` in `ECX`, stack arguments: `rttiType`, `id`, `naval`, `resume`) | 13 bytes: `83 EC 14 53 55 8B 6C 24 24 56 57 8B F9` | Unit order → `GuideOnOrder` |
+| `Keyboard_Process` | `0x0055DEE0` | `__fastcall` (`input` in `ECX`) | 13 bytes: `83 EC 08 53 55 56 8B E9 E8 33 05 00 00` | Intercept the hotkey before the engine handler (Scatter and so on) |
+| `GScreenClass::Render` | `0x004F4480` | `__thiscall` (`this` in `ECX`) | `83 EC 08 A1 1C 73 88 00 55 8B 2D 14 73 88 00 56 8B F1` | Hotkey polling while paused and `Alt` edge detection; remembers `self` for `Flag_To_Redraw` |
+| `GScreenClass::Blit_Display` | `0x004F45B0` | `__thiscall` (`this` in `ECX`) | `A0 F0 0D 8A 00 81 EC C0 00 00 00 84 C0` | Draw the overlay on `LogicalSurface` before the frame goes to the screen |
 
-> **Важно про сигнатуры.** `CnCNet-Spawner.dll` через Syringe ставит свои хуки на `0x004FA35D` (`Begin_Production + 0xD`, размер 8) и `0x0055DEED` (`Keyboard_Process + 0xD`, размер 5). Syringe заменяет байты с этих адресов переходами, поэтому проверять можно только первые 13 байт — до смещения `+0xD`. Полные исходные сигнатуры: `83 EC 14 53 55 8B 6C 24 24 56 57 8B F9 85 ED 7D` и `83 EC 08 53 55 56 8B E9 E8 33 05 00 00 8B 45 00 85 C0`.
+> **Important note about signatures.** `CnCNet-Spawner.dll` installs its own Syringe hooks at `0x004FA35D` (`Begin_Production + 0xD`, size 8) and `0x0055DEED` (`Keyboard_Process + 0xD`, size 5). Syringe replaces the bytes at those addresses with jumps, so we can check only the first 13 bytes — before the `+0xD` offset. Full original signatures: `83 EC 14 53 55 8B 6C 24 24 56 57 8B F9 85 ED 7D` and `83 EC 08 53 55 56 8B E9 E8 33 05 00 00 8B 45 00 85 C0`.
 
-### Вызываемые функции движка
+### Engine functions called
 
-| Функция | Адрес | Соглашение | Роль |
+| Function | Address | Calling convention | Role |
 |---|---|---|---|
-| `Fetch_Techno_Type` | `0x0048DCD0` | **`__fastcall`** (`type` в `ECX`, `id` в `EDX`) | `TechnoTypeClass*` по `(RTTIType, id)`; дизассемблер: `lea eax,[ecx-1]`, `mov (%eax,%edx,4),%eax` |
-| `FUN_00730A90` (Print_Message) | `0x00730A90` | `__fastcall` (`const wchar_t*`, `int timeout`) | Сообщение в игровой чат/лог |
-| `Hold_Scenario` | `0x00684060` | `__fastcall` (`int seconds`) | `Hold_Scenario(0)` — заморозка симуляции до `Release_Scenario` (`HoldCount++`) |
-| `Release_Scenario` | `0x00684180` | без аргументов | Снятие заморозки (`HoldCount--`) |
-| `WWKeyboardClass::Clear` | `0x0054F720` | `__fastcall` (`this` в `ECX`) | Очистка буфера клавиатуры при входе в паузу |
-| `GScreenClass::Flag_To_Redraw` | `0x004F42F0` | `__thiscall` (`this` в `ECX`, `flags` в стеке) | `GS_REDRAW_ALL = 2` — полная перерисовка после закрытия окна |
-| `DSurface::Bytes_Per_Pixel` | `0x004BAD60` | `__thiscall` | Байт на пиксель поверхности (2 или 4) |
-| `DSurface::Stride` | `0x004BAD70` | `__thiscall` | Ширина строки в байтах |
-| `DSurface::Lock` | `0x004BAD80` | `__thiscall` (`self`, `x`, `y`) | Доступ к буферу пикселей; возвращает `NULL`, если окно не в фокусе и не windowed |
-| `DSurface::Unlock` | `0x004BAF40` | `__thiscall` | Завершение доступа к буферу |
-| `Simple_Text_Print_Wide` | `0x004A5EB0` | `__fastcall` | Штатный вывод текста движка (не используется: нет кириллицы) |
-| `BitFont::GetTextDimension` | `0x00433CF0` | `__thiscall` | Измерение текста шрифтом движка (не используется после перехода на GDI) |
+| `Fetch_Techno_Type` | `0x0048DCD0` | **`__fastcall`** (`type` in `ECX`, `id` in `EDX`) | `TechnoTypeClass*` from `(RTTIType, id)`; disassembly: `lea eax,[ecx-1]`, `mov (%eax,%edx,4),%eax` |
+| `FUN_00730A90` (Print_Message) | `0x00730A90` | `__fastcall` (`const wchar_t*`, `int timeout`) | Message to game chat/log |
+| `Hold_Scenario` | `0x00684060` | `__fastcall` (`int seconds`) | `Hold_Scenario(0)` — freeze the simulation until `Release_Scenario` (`HoldCount++`) |
+| `Release_Scenario` | `0x00684180` | no arguments | Release the freeze (`HoldCount--`) |
+| `WWKeyboardClass::Clear` | `0x0054F720` | `__fastcall` (`this` in `ECX`) | Clear the keyboard buffer when entering pause |
+| `GScreenClass::Flag_To_Redraw` | `0x004F42F0` | `__thiscall` (`this` in `ECX`, `flags` on the stack) | `GS_REDRAW_ALL = 2` — full redraw after the window closes |
+| `DSurface::Bytes_Per_Pixel` | `0x004BAD60` | `__thiscall` | Bytes per surface pixel (2 or 4) |
+| `DSurface::Stride` | `0x004BAD70` | `__thiscall` | Row width in bytes |
+| `DSurface::Lock` | `0x004BAD80` | `__thiscall` (`self`, `x`, `y`) | Access the pixel buffer; returns `NULL` if the window has no focus and is not windowed |
+| `DSurface::Unlock` | `0x004BAF40` | `__thiscall` | End pixel buffer access |
+| `Simple_Text_Print_Wide` | `0x004A5EB0` | `__fastcall` | Standard engine text output (not used: no Cyrillic) |
+| `BitFont::GetTextDimension` | `0x00433CF0` | `__thiscall` | Measure text with the engine font (not used after the GDI switch) |
 
-### Глобальные переменные и смещения
+### Global variables and offsets
 
-| Что | Адрес / смещение | Примечание |
+| What | Address / offset | Note |
 |---|---|---|
-| `PlayerPtr` | `0x00A83D4C` | `HouseClass*` локального игрока |
-| `Session` | `0x00A8B238` | `Session.Type` по смещению 0: `GAME_NORMAL = 0`, `GAME_SKIRMISH = 5` |
-| `GameInFocus` | `0x00A8ED80` | `bool`; проверяется перед реакцией на клавиши |
-| `LogicalSurface` | `0x00887314` | `Surface*`; во время `Render`/`Blit_Display` это `CompositeSurface` |
+| `PlayerPtr` | `0x00A83D4C` | `HouseClass*` of the local player |
+| `Session` | `0x00A8B238` | `Session.Type` at offset 0: `GAME_NORMAL = 0`, `GAME_SKIRMISH = 5` |
+| `GameInFocus` | `0x00A8ED80` | `bool`; checked before reacting to keys |
+| `LogicalSurface` | `0x00887314` | `Surface*`; during `Render`/`Blit_Display` this is `CompositeSurface` |
 | `Keyboard` | `0x0087F770` | `WWKeyboardClass*` |
-| `Scen` | `0x00A8B230` | `ScenarioClass*`; `HoldCount` по смещению `+0x62C` |
-| `BitFont::Instance` | `0x0089C4D0` | `BitFont*` (не используется) |
-| Сдвиги hicolor | `0x008A0DD0`..`0x008A0DE4` | `RedRight`, `RedLeft`, `BlueRight`, `BlueLeft`, `GreenRight`, `GreenLeft` |
-| `AbstractTypeClass::ID` | `+0x24` | `char[]` — ID типа из rules (например, `E1`) |
-| `AbstractTypeClass::UIName` | `+0x60` | `const wchar_t*` — отображаемое имя |
+| `Scen` | `0x00A8B230` | `ScenarioClass*`; `HoldCount` at offset `+0x62C` |
+| `BitFont::Instance` | `0x0089C4D0` | `BitFont*` (not used) |
+| Hicolor shifts | `0x008A0DD0`..`0x008A0DE4` | `RedRight`, `RedLeft`, `BlueRight`, `BlueLeft`, `GreenRight`, `GreenLeft` |
+| `AbstractTypeClass::ID` | `+0x24` | `char[]` — type ID from rules (for example, `E1`) |
+| `AbstractTypeClass::UIName` | `+0x60` | `const wchar_t*` — display name |
 
-### RTTI-типы
+### RTTI types
 
-| Константа | Значение |
+| Constant | Value |
 |---|---|
 | `RTTI_AIRCRAFTTYPE` | 3 |
 | `RTTI_INFANTRYTYPE` | 16 |
 | `RTTI_UNITTYPE` | 40 |
 
-В `Hooked_Begin_Production` пропускаются только эти три типа (плюс проверки локального игрока и режима). Заказы зданий (`rtti=7`) и прочего отсеиваются.
+`Hooked_Begin_Production` lets only these three types through (plus the local player and game mode checks). Building orders (`rtti=7`) and other types are filtered out.
 
-### Формат поверхности
+### Surface format
 
-Определяется в рантайме: `bpp = Bytes_Per_Pixel(surface)`, сдвиги цветов читаются из статических переменных движка.
+Determined at runtime: `bpp = Bytes_Per_Pixel(surface)`, color shifts are read from static engine variables.
 
-- **16-bit hicolor** (`bpp == 2`): пиксель собирается `((r >> rl) << rr) | ((g >> gl) << gr) | ((b >> bl) << br)`; для стандартного RGB565 это `r=11/3, g=5/2, b=0/3`.
-- **32-bit** (`bpp == 4`): `0xFFRRGGBB` (в памяти BGRA).
-- Затемнение экрана: для 16-bit `(p >> 1) & 0x7BEF`, для 32-bit `(p & 0xFF000000) | ((p >> 1) & 0x007F7F7F)`.
+- **16-bit hicolor** (`bpp == 2`): a pixel is built as `((r >> rl) << rr) | ((g >> gl) << gr) | ((b >> bl) << br)`; for standard RGB565 this is `r=11/3, g=5/2, b=0/3`.
+- **32-bit** (`bpp == 4`): `0xFFRRGGBB` (BGRA in memory).
+- Screen darkening: for 16-bit `(p >> 1) & 0x7BEF`, for 32-bit `(p & 0xFF000000) | ((p >> 1) & 0x007F7F7F)`.
 
 ---
 
-## 3. Загрузка плагина через Syringe и лаунчер
+## 3. Loading the plugin through Syringe and the launcher
 
-### `InjectDlls` против `-i=`
+### `InjectDlls` vs `-i=`
 
-- **`InjectDlls=LuaAPI.dll`** (в `Resources/ClientDefinitions.ini`) — DLL внедряется лаунчером/инжектором в уже запущенный процесс. `LuaAPI.dll` не имеет экспортов, поэтому Syringe не может загрузить её через `-i=`.
-- **`-i=UnitGuides.dll`** — штатный механизм Syringe: DLL загружается до старта игры, и Syringe применяет её таблицу хуков. Для этого в `ExtraCommandLineParams` (и в `SyringeArgs` в `launcher_config.json`) добавляется `-i=UnitGuides.dll`:
+- **`InjectDlls=LuaAPI.dll`** (in `Resources/ClientDefinitions.ini`) — the DLL is injected by the launcher/injector into an already running process. `LuaAPI.dll` has no exports, so Syringe cannot load it through `-i=`.
+- **`-i=UnitGuides.dll`** — the standard Syringe mechanism: the DLL is loaded before the game starts, and Syringe applies its hook table. For this, add `-i=UnitGuides.dll` to `ExtraCommandLineParams` (and to `SyringeArgs` in `launcher_config.json`):
 
 ```ini
-; Resources/ClientDefinitions.ini (и client-package/Resources/ClientDefinitions.ini)
+; Resources/ClientDefinitions.ini (and client-package/Resources/ClientDefinitions.ini)
 ExtraCommandLineParams=-i=Ares.dll -i=CnCNet-Spawner.dll -i=Phobos.dll -i=UnitGuides.dll gamemd-spawn.exe --args="-SPAWN -LOG -CD -Include -Inheritance -RA2ModeSaveID=0x8d113b94"
 ```
 
@@ -169,48 +169,48 @@ ExtraCommandLineParams=-i=Ares.dll -i=CnCNet-Spawner.dll -i=Phobos.dll -i=UnitGu
 ]
 ```
 
-> `Resources/ClientDefinitions.ini` в игровой папке деплоится из `client-package/Resources/ClientDefinitions.ini` скриптом `Tools/deploy-client.ps1`. Правки нужно вносить в оба файла (и в `launcher_config.json`, если используется прямой лаунчер).
+> `Resources/ClientDefinitions.ini` in the game folder is deployed from `client-package/Resources/ClientDefinitions.ini` by the `Tools/deploy-client.ps1` script. Make the changes in both files (and in `launcher_config.json` if you use the launcher directly).
 
-### Зачем якорь `.syhks00` и экспорт `SyringeHandshake`
+### Why the `.syhks00` anchor and the `SyringeHandshake` export
 
-Syringe/SyringeEx загружает DLL по `-i=` только если находит в ней секцию `.syhks00` (таблицу хуков) или файл `.inj`. Обычная DLL без этой секции молча пропускается.
+Syringe/SyringeEx loads a DLL through `-i=` only if it finds a `.syhks00` section (hook table) or a `.inj` file in it. A regular DLL without that section is silently skipped.
 
-В `dllmain.cpp`:
+In `dllmain.cpp`:
 
-- Секция `.syhks00` содержит одну запись-якорь `{ hookAddr = 0, hookSize = 0, hookName = "SyringeHandshake" }`. Syringe видит DLL, вызывает `LoadLibrary` в процессе игры, но не патчит код игры через эту запись (адрес 0 — терминатор таблицы).
-- Экспорт `SyringeHandshake` возвращает `S_OK` и пишет сообщение `"UnitGuides ready"` — для `--handshakes` и классического Syringe.
-- Настоящие хуки ставит сама DLL через MinHook.
+- The `.syhks00` section contains one anchor entry `{ hookAddr = 0, hookSize = 0, hookName = "SyringeHandshake" }`. Syringe sees the DLL and calls `LoadLibrary` inside the game process, but does not patch game code through this entry (address 0 is the table terminator).
+- The `SyringeHandshake` export returns `S_OK` and prints the message `"UnitGuides ready"` — for `--handshakes` and classic Syringe.
+- The DLL itself installs the real hooks through MinHook.
 
-### Проверка имени процесса в `DllMain`
+### Process name check in `DllMain`
 
-Syringe вызывает `LoadLibrary` на DLL ещё внутри `Syringe.exe` (для handshake). Чтобы не ставить хуки в процессе Syringe, `DllMain` проверяет имя исполняемого файла:
+Syringe calls `LoadLibrary` on the DLL while still inside `Syringe.exe` (for the handshake). To avoid installing hooks in the Syringe process, `DllMain` checks the executable name:
 
 ```cpp
-IsGameProcess() == true только для "gamemd.exe" или "gamemd-spawn.exe"
+IsGameProcess() == true only for "gamemd.exe" or "gamemd-spawn.exe"
 ```
 
-Только тогда создаётся рабочий поток `Bootstrap` (нельзя делать тяжёлую работу под loader lock), который:
+Only then is the `Bootstrap` worker thread created (heavy work is not allowed under the loader lock). It:
 
-1. открывает `UnitGuides.log` рядом с DLL;
-2. читает `UnitGuides.ini`;
-3. загружает секции гайдов;
-4. инициализирует MinHook и ставит 4 хука.
+1. opens `UnitGuides.log` next to the DLL;
+2. reads `UnitGuides.ini`;
+3. loads the guide sections;
+4. initializes MinHook and installs the 4 hooks.
 
-При `DLL_PROCESS_DETACH` с `reserved == nullptr` (обычная выгрузка) хуки снимаются; при завершении процесса (`reserved != nullptr`) очистка пропускается.
+On `DLL_PROCESS_DETACH` with `reserved == nullptr` (normal unload), the hooks are removed; on process termination (`reserved != nullptr`), cleanup is skipped.
 
 ---
 
-## 4. Конфигурация и добавление новых гайдов
+## 4. Configuration and adding new guides
 
-### Формат `UnitGuides.ini`
+### `UnitGuides.ini` format
 
-Файл лежит рядом с `UnitGuides.dll` (в корне игры). Кодировка — UTF-8 (можно с BOM) или UTF-16LE с BOM.
+The file sits next to `UnitGuides.dll` (in the game root folder). Encoding — UTF-8 (with or without BOM) or UTF-16LE with BOM.
 
 ```ini
 [General]
-Enabled=yes            ; yes/true/on/1 или no/false/off/0
-GuideKey=Alt           ; A-Z, 0-9, F1..F12, Alt, LAlt, RAlt, Space, Tab, Escape, Enter или 0x12
-MessageTimeout=300     ; время жизни подсказки в тиках игры (15 тиков = 1 секунда)
+Enabled=yes            ; yes/true/on/1 or no/false/off/0
+GuideKey=Alt           ; A-Z, 0-9, F1..F12, Alt, LAlt, RAlt, Space, Tab, Escape, Enter or 0x12
+MessageTimeout=300     ; hint lifetime in game ticks (15 ticks = 1 second)
 
 [Guides]
 ; UnitTypeID=GuideSection
@@ -218,207 +218,207 @@ E1=GI
 
 [GI]
 Title=GI
-Text=Дешёвая пехота. Строится в казарме.\nХорошо работает против пехоты и легкой техники.\nНажмите Alt, чтобы закрыть гайд.
+Text=Cheap infantry. Built in the barracks.\nGood against infantry and light vehicles.\nPress Alt to close the guide.
 Gif=guides\gi.gif
 ```
 
-- `[Guides]` — соответствие ID типа из `rulesmd.ini` (секция юнита, например `E1`, `MTNK`) и имени секции гайда.
-- `Title` — заголовок окна (если пусто, берётся ID типа).
-- `Text` — описание; `\n` превращается в перенос строки, длинный текст автоматически переносится по словам (`DT_WORDBREAK`).
-- `Gif` — путь к GIF относительно папки с DLL (или абсолютный). Если файла нет/битый — окно рисуется без картинки, в лог пишется причина.
-- `GuideKey` читается один раз при старте. `Alt` — системная клавиша, поэтому дополнительно опрашивается через `GetAsyncKeyState(VK_MENU/VK_LMENU/VK_RMENU)` с edge-детектом в `GuideOnRenderTick` (работает и до паузы, и на паузе). Для `Alt` в подсказках выводится `Alt`.
+- `[Guides]` — maps a type ID from `rulesmd.ini` (unit section, for example `E1`, `MTNK`) to a guide section name.
+- `Title` — window title (if empty, the type ID is used).
+- `Text` — description; `\n` becomes a line break, long text wraps automatically by words (`DT_WORDBREAK`).
+- `Gif` — path to the GIF relative to the DLL folder (or absolute). If the file is missing or broken — the window draws without an image, and the reason goes to the log.
+- `GuideKey` is read once at startup. `Alt` is a system key, so it is also polled through `GetAsyncKeyState(VK_MENU/VK_LMENU/VK_RMENU)` with edge detection in `GuideOnRenderTick` (works before and during pause). For `Alt`, the hints show `Alt`.
 
-### Как добавить гайд для нового юнита
+### How to add a guide for a new unit
 
-1. Найдите ID типа юнита в `rulesmd.ini` (имя секции, например `MTNK` для Grizzly).
-2. В `UnitGuides.ini` добавьте строку в `[Guides]`:
+1. Find the unit type ID in `rulesmd.ini` (the section name, for example `MTNK` for Grizzly).
+2. Add a line to `[Guides]` in `UnitGuides.ini`:
    ```ini
    MTNK=GRIZZLY
    ```
-3. Добавьте секцию гайда:
+3. Add the guide section:
    ```ini
    [GRIZZLY]
    Title=Grizzly Battle Tank
-   Text=Основной танк союзников.\nХорош против техники и пехоты.\nНажмите Alt, чтобы закрыть гайд.
+   Text=Main Allied tank.\nGood against vehicles and infantry.\nPress Alt to close the guide.
    Gif=guides\grizzly.gif
    ```
-4. Положите GIF в `guides\` рядом с DLL (или укажите свой путь в `Gif=`).
-5. Перезапустите игру (конфиг читается при старте). Пересборка DLL не нужна, если вы не меняли код.
+4. Put the GIF in `guides\` next to the DLL (or set your own path in `Gif=`).
+5. Restart the game (the config is read at startup). Rebuilding the DLL is not needed if you did not change code.
 
-### Требования к GIF
+### GIF requirements
 
-- Формат: анимированный GIF87a/GIF89a (WIC декодирует все кадры, учитывает смещение кадра, прозрачность, disposal 0/2/3 и задержку `/grctlext/Delay`; задержка < 20 мс поднимается до 100 мс).
-- Рекомендуемый размер: **400×300 (4:3)** или **480×270 (16:9)**; ширина до ~700 px, высота до ~300–360 px.
-- Окно: ширина 58% экрана, но не меньше 420 и не больше 720 px; GIF вписывается в ширину текста и в ~40% высоты экрана с сохранением пропорций. Уменьшение допускается, растягивание — нет (масштаб не больше 1:1).
-- Прозрачные пиксели GIF подмешиваются к цвету панели `RGB(16, 20, 30)` при загрузке.
-- Ограничения декодера: размеры до 4096 px, суммарный буфер кадров до 64 МБ. При ошибке окно рисуется без GIF, игра не падает.
+- Format: animated GIF87a/GIF89a (WIC decodes all frames, handles frame offset, transparency, disposal 0/2/3, and the `/grctlext/Delay` delay; a delay below 20 ms is raised to 100 ms).
+- Recommended size: **400×300 (4:3)** or **480×270 (16:9)**; width up to ~700 px, height up to ~300–360 px.
+- Window: 58% of screen width, but not less than 420 and not more than 720 px; the GIF fits the text width and ~40% of screen height, keeping its proportions. Shrinking is allowed, stretching is not (scale never above 1:1).
+- Transparent GIF pixels are blended with the panel color `RGB(16, 20, 30)` during load.
+- Decoder limits: dimensions up to 4096 px, total frame buffer up to 64 MB. On error, the window draws without the GIF and the game does not crash.
 
-### Загрузка GIF из `.mix`-архива
+### Loading a GIF from a `.mix` archive
 
-GIF можно хранить не только отдельным файлом, но и внутри `.mix`-архива игры. Плагин читает его через `CCFileClass` (адреса `0x004739F0` / `0x00473C50` / `0x00473D10` / `0x00473B10` / `0x00473C00` / `0x00473CE0` / `0x004019A0` в `gamemd.exe` 1.001), который сам ищет файл: сначала на диске, затем в смонтированных `.mix`-архивах.
+A GIF can live not only as a separate file, but also inside a game `.mix` archive. The plugin reads it through `CCFileClass` (addresses `0x004739F0` / `0x00473C50` / `0x00473D10` / `0x00473B10` / `0x00473C00` / `0x00473CE0` / `0x004019A0` in `gamemd.exe` 1.001), which searches for the file itself: first on disk, then in mounted `.mix` archives.
 
-Как положить GIF в микс:
+How to put a GIF into a mix:
 
-1. Упакуйте файл с **плоским именем** без папки, например `GI.GIF` (имя из 8.3 или длинное — движку не важно, важен только CRC от строки в верхнем регистре).
-2. Положите запись в `expandmd07.mix` (или любой `expandmdXX.mix`) — этот микс движок загружает автоматически при старте. Файл `yurisecho.mix` сам по себе движком не монтируется.
-3. В `UnitGuides.ini` укажите то же имя: `Gif=GI.GIF`.
+1. Pack the file with a **flat name** and no folder, for example `GI.GIF` (an 8.3 or long name — it does not matter to the engine; only the CRC of the upper-case string matters).
+2. Put the entry into `expandmd07.mix` (or any `expandmdXX.mix`) — the engine loads this mix automatically at startup. The `yurisecho.mix` file is not mounted by the engine by itself.
+3. In `UnitGuides.ini`, use the same name: `Gif=GI.GIF`.
 
-Почему нельзя передавать в `CCFileClass` абсолютный путь из `ResolvePath`: движок хеширует всю строку имени целиком (`MixFileClass::Offset` делает `strupr` и считает CRC32). Абсолютный путь `D:\Games\...\guides\gi.gif` даёт другой CRC, чем запись `GI.GIF` в миксе, и поиск не сработает. Поэтому в `Guide` хранятся два имени: исходное относительное (`gifName`) — для `.mix` и loose-файла рядом с игрой, и абсолютный путь (`gifPath`) — только как запасной вариант для файла на диске.
+Why you must not pass the absolute path from `ResolvePath` to `CCFileClass`: the engine hashes the whole name string (`MixFileClass::Offset` runs `strupr` and computes CRC32). The absolute path `D:\Games\...\guides\gi.gif` gives a different CRC than the `GI.GIF` entry in the mix, and the lookup fails. That is why `Guide` stores two names: the original relative one (`gifName`) — for the `.mix` and a loose file next to the game, and the absolute path (`gifPath`) — only as a fallback for a file on disk.
 
-Порядок поиска при открытии гайда:
+Lookup order when a guide opens:
 
-1. `CCFileClass(gifName)` — если файл есть на диске по относительному пути или в `.mix`; в лог пишется `source=mix/ccfile`.
-2. Старый путь `CreateDecoderFromFilename(gifPath)` — если первый вариант не нашёл файл; в лог пишется `source=disk`.
+1. `CCFileClass(gifName)` — if the file exists on disk at the relative path or in a `.mix`; the log gets `source=mix/ccfile`.
+2. The old path `CreateDecoderFromFilename(gifPath)` — if the first attempt did not find the file; the log gets `source=disk`.
 
-Важно: регистр имени не важен (движок переводит строку в верхний регистр), но слэши (`\`), расширение и отсутствие/наличие папки должны совпадать с тем, как запись упакована в микс. Loose-файл с тем же относительным именем перекрывает запись в миксе — это удобно для локального теста. Читать GIF нужно только в `GuideOpen` на игровом потоке, когда все `expandmdXX.mix` уже смонтированы (не в `DllMain`).
+Important: letter case does not matter (the engine upper-cases the string), but slashes (`\`), the extension, and the presence or absence of a folder must match how the entry is packed in the mix. A loose file with the same relative name overrides the mix entry — that is handy for local testing. Read the GIF only in `GuideOpen` on the game thread, when all `expandmdXX.mix` files are already mounted (not in `DllMain`).
 
-### Сборка
+### Build
 
 ```bat
 UnitGuides\build.bat
 ```
 
-Скрипт вызывает `vcvars32.bat`, конфигурирует CMake (Visual Studio 17 2022, Win32), собирает Release и копирует `UnitGuides.dll` и `UnitGuides.ini` в корень репозитория. После сборки DLL нужно скопировать в игровую папку рядом с `gamemd.exe` (и `UnitGuides.ini`, если меняли).
+The script calls `vcvars32.bat`, configures CMake (Visual Studio 17 2022, Win32), builds Release, and copies `UnitGuides.dll` and `UnitGuides.ini` to the repository root. After the build, copy the DLL to the game folder next to `gamemd.exe` (and `UnitGuides.ini` if you changed it).
 
 ---
 
-## 5. Ошибки, грабли и список «DON'T» (и почему)
+## 5. Bugs, pitfalls, and the "DON'T" list (and why)
 
-### 5.1. `ccs=UTF-8` в `_wfopen` + узкий `fwrite`/`fflush` → fastfail `0xC0000409`
+### 5.1. `ccs=UTF-8` in `_wfopen` + narrow `fwrite`/`fflush` → fastfail `0xC0000409`
 
-**Симптом.** Игра вылетает через ~1 мс после первых строк лога. В `syringe.log`: `Exception (Code: 0xC0000409 at ...)`, в `UnitGuides.log` — мусорные символы (UTF-8 байты, перекодированные как UTF-16), обрывается после `guide loaded`, нет `hook installed`.
+**Symptom.** The game crashes ~1 ms after the first log lines. In `syringe.log`: `Exception (Code: 0xC0000409 at ...)`, in `UnitGuides.log` — garbage characters (UTF-8 bytes re-encoded as UTF-16), stops after `guide loaded`, no `hook installed`.
 
-**Причина.** Лог открывался как `_wfopen(path, L"a, ccs=UTF-8")`, а писался узкими `fwrite`/`fflush`. В таком режиме UCRT ожидает широкие функции; буфер потока оказывается в некорректном состоянии (`_base = NULL` при ненулевой длине), `fflush` вызывает `invalid_parameter`, и CRT делает `__fastfail` (`int 29h` в `__invoke_watson`).
+**Cause.** The log was opened with `_wfopen(path, L"a, ccs=UTF-8")` and written with narrow `fwrite`/`fflush`. In that mode UCRT expects wide functions; the stream buffer ends up in an invalid state (`_base = NULL` with non-zero length), `fflush` calls `invalid_parameter`, and the CRT calls `__fastfail` (`int 29h` in `__invoke_watson`).
 
-**Как правильно.** Открывать лог в бинарном режиме и писать уже готовые UTF-8 байты:
+**Correct way.** Open the log in binary mode and write ready UTF-8 bytes:
 
 ```cpp
 g_logFile = _wfopen(path.c_str(), L"ab");
 ```
 
-### 5.2. `GetPrivateProfileIntW` для `Enabled=yes` → молча `0`
+### 5.2. `GetPrivateProfileIntW` for `Enabled=yes` → silent `0`
 
-**Симптом.** В логе `config: enabled=0`, хотя в INI `Enabled=yes`. Заказы логируются, но гайд не открывается.
+**Symptom.** The log shows `config: enabled=0`, although the INI has `Enabled=yes`. Orders are logged, but the guide does not open.
 
-**Причина.** `GetPrivateProfileIntW` не понимает `yes`/`true` и возвращает `0` (а не значение по умолчанию).
+**Cause.** `GetPrivateProfileIntW` does not understand `yes`/`true` and returns `0` (not the default value).
 
-**Как правильно.** Читать значение строкой и трактовать `yes/true/on/1` как включено, `no/false/off/0` — как выключено.
+**Correct way.** Read the value as a string and treat `yes/true/on/1` as enabled, `no/false/off/0` as disabled.
 
-### 5.3. Слишком длинные сигнатуры функций `gamemd` → конфликт с `CnCNet-Spawner.dll`
+### 5.3. Too long `gamemd` function signatures → conflict with `CnCNet-Spawner.dll`
 
-**Симптом.** В логе `HouseClass::Begin_Production signature MISMATCH at 004FA350, hook skipped` и `Keyboard_Process signature MISMATCH at 0055DEE0, hook skipped`, хотя байты в exe на диске совпадают. Хуки `Render` и `Blit_Display` при этом ставятся.
+**Symptom.** The log shows `HouseClass::Begin_Production signature MISMATCH at 004FA350, hook skipped` and `Keyboard_Process signature MISMATCH at 0055DEE0, hook skipped`, although the bytes in the exe on disk match. The `Render` and `Blit_Display` hooks still install.
 
-**Причина.** `CnCNet-Spawner.dll` через Syringe хукает `0x004FA35D` (`+0xD`, размер 8) и `0x0055DEED` (`+0xD`, размер 5). Syringe заменяет байты с этих адресов переходами, поэтому `memcmp` по 15/18 байтам не совпадает.
+**Cause.** `CnCNet-Spawner.dll` hooks `0x004FA35D` (`+0xD`, size 8) and `0x0055DEED` (`+0xD`, size 5) through Syringe. Syringe replaces the bytes at those addresses with jumps, so a 15/18-byte `memcmp` fails.
 
-**Как правильно.** Проверять только байты до чужих хуков — первые 13 байт (до `+0xD`). MinHook встаёт на начало функции, его трамплин выполняет оригинальные инструкции и доходит до хука CnCNet-Spawner.
+**Correct way.** Check only the bytes before other hooks — the first 13 bytes (before `+0xD`). MinHook hooks the start of the function; its trampoline runs the original instructions and reaches the CnCNet-Spawner hook.
 
-### 5.4. `Fetch_Techno_Type` объявлена как `__cdecl` вместо `__fastcall`
+### 5.4. `Fetch_Techno_Type` declared as `__cdecl` instead of `__fastcall`
 
-**Симптом.** `Begin_Production raw` показывает корректные `self == player`, `session=5`, `rtti=16`, `id=0`, но в логе нет строки `order:` и не появляется подсказка. `Alt` ловится (`focus=1`), но `hint=0`.
+**Symptom.** `Begin_Production raw` shows valid `self == player`, `session=5`, `rtti=16`, `id=0`, but there is no `order:` line in the log and no hint. `Alt` is caught (`focus=1`), but `hint=0`.
 
-**Причина.** В `gamemd` `Fetch_Techno_Type` (`0x0048DCD0`) — `__fastcall`: `type` в `ECX`, `id` в `EDX` (`lea eax,[ecx-1]`). При вызове через `__cdecl` аргументы уходят в стек, в регистрах мусор → функция возвращает `NULL` → `GetTechnoTypeId` возвращает пустую строку → `GuideOnOrder` молча выходит на `if (typeId.empty()) return;`.
+**Cause.** In `gamemd`, `Fetch_Techno_Type` (`0x0048DCD0`) is `__fastcall`: `type` in `ECX`, `id` in `EDX` (`lea eax,[ecx-1]`). Called as `__cdecl`, the arguments go on the stack, the registers hold garbage → the function returns `NULL` → `GetTechnoTypeId` returns an empty string → `GuideOnOrder` silently exits at `if (typeId.empty()) return;`.
 
-**Как правильно.**
+**Correct way.**
 
 ```cpp
 typedef void* (__fastcall* FetchTechnoTypeFn)(int rttiType, int id);
 ```
 
-### 5.5. `BitFont` / `Simple_Text_Print_Wide` и кириллица в английской сборке
+### 5.5. `BitFont` / `Simple_Text_Print_Wide` and Cyrillic in the English build
 
-**Симптом.** В окне гайда русские буквы рисуются красными квадратами-заглушками; латиница (`GI`, `Alt`) отображается нормально.
+**Symptom.** In the guide window, Russian letters draw as red placeholder squares; Latin text (`GI`, `Alt`) displays correctly.
 
-**Причина.** Встроенный `BitFont` английской сборки RA2/YR не содержит кириллических глифов.
+**Cause.** The built-in `BitFont` of the English RA2/YR build has no Cyrillic glyphs.
 
-**Как правильно.** Для кастомного UI рендерить текст один раз через Win32 GDI в 32-битный DIB (`CreateCompatibleDC` + `CreateDIBSection` + `CreateFontW` с `Segoe UI`, `DEFAULT_CHARSET`, `CLEARTYPE_QUALITY`), конвертировать в формат поверхности и кешировать. В `Blit_Display` только блитить готовый битмап панели. Заголовок, описание (`DT_WORDBREAK`) и нижняя подсказка рисуются один раз при открытии (и при смене разрешения), не на каждом кадре.
+**Correct way.** For custom UI, render text once through Win32 GDI into a 32-bit DIB (`CreateCompatibleDC` + `CreateDIBSection` + `CreateFontW` with `Segoe UI`, `DEFAULT_CHARSET`, `CLEARTYPE_QUALITY`), convert to the surface format, and cache it. In `Blit_Display`, only blit the ready panel bitmap. The title, description (`DT_WORDBREAK`), and bottom hint are drawn once when the window opens (and when the resolution changes), not on every frame.
 
-### 5.6. `Pause_Scenario()` вместо `Hold_Scenario(0)`
+### 5.6. `Pause_Scenario()` instead of `Hold_Scenario(0)`
 
-**Симптом.** Открытие гайда вызывает ESC-меню/останавливает звук или ведёт себя не как заморозка симуляции.
+**Symptom.** Opening a guide brings up the ESC menu, stops sound, or does not behave like a simulation freeze.
 
-**Причина.** `Pause_Scenario()` — это пауза меню ESC. Для настоящей заморозки без меню используется счётчик `HoldCount` сценария.
+**Cause.** `Pause_Scenario()` is the ESC menu pause. For a real freeze without the menu, the scenario `HoldCount` counter is used.
 
-**Как правильно.** При открытии — `Hold_Scenario(0)` (держать бессрочно), при закрытии — ровно один раз `Release_Scenario()`. Перед паузой очищать буфер клавиатуры (`Keyboard->Clear()`), чтобы отпускание клавиши не сработало повторно.
+**Correct way.** On open — `Hold_Scenario(0)` (hold indefinitely); on close — exactly once `Release_Scenario()`. Before the pause, clear the keyboard buffer (`Keyboard->Clear()`), so releasing the key does not trigger again.
 
-### 5.7. Попытка сделать фичу целиком на LuaAPI
+### 5.7. Trying to build the feature entirely on LuaAPI
 
-**Почему не работает.** На паузе `CurrentFrame` не растёт и Lua-апдейт не тикает, поэтому Lua-скрипт не может ни отрисовать окно, ни обработать закрытие по хоткею во время паузы. Поэтому логика вынесена в нативный плагин с хуками рендера и клавиатуры.
+**Why it does not work.** While paused, `CurrentFrame` does not advance and the Lua update does not tick, so a Lua script can neither draw the window nor handle the close hotkey during the pause. That is why the logic lives in a native plugin with render and keyboard hooks.
 
-### 5.8. Кириллица в `MessageListClass` (верхний чат/лог)
+### 5.8. Cyrillic in `MessageListClass` (top chat/log)
 
-**Симптом.** Подсказка «Вы заказали ...» в игровом чате может отображаться квадратами в английской сборке.
+**Symptom.** The hint "You ordered ..." in game chat may show as squares in the English build.
 
-**Причина.** `MessageListClass` тоже использует встроенный `BitFont` без кириллицы.
+**Cause.** `MessageListClass` also uses the built-in `BitFont` without Cyrillic.
 
-**Как правильно.** Либо использовать русифицированный шрифт игры, либо писать подсказку латиницей, либо рисовать подсказку отдельным GDI-рендером (как окно гайда). В текущей реализации текст подсказки в чате идёт через `FUN_00730A90` и зависит от шрифта игры.
+**Correct way.** Either use a Russian game font, or write the hint in Latin, or draw the hint with a separate GDI render (like the guide window). In the current implementation, the chat hint goes through `FUN_00730A90` and depends on the game font.
 
-### 5.9. Декодирование GIF на каждом кадре
+### 5.9. Decoding the GIF on every frame
 
-**Симптом.** Просадки FPS/фризы при открытом окне, лишние аллокации.
+**Symptom.** FPS drops/freezes while the window is open, extra allocations.
 
-**Как правильно.** Декодировать GIF через WIC один раз при открытии (`GifLoad`), все кадры сразу конвертировать в формат поверхности (16-bit hicolor / 32-bit BGRA) и хранить в памяти. В `Blit_Display` только выбирать кадр по `GetTickCount64() - openTimeMs` и копировать/масштабировать его. При закрытии освобождать буфер (`GifAnimation::Clear()`).
+**Correct way.** Decode the GIF through WIC once on open (`GifLoad`), convert all frames to the surface format (16-bit hicolor / 32-bit BGRA) right away, and keep them in memory. In `Blit_Display`, only pick the frame by `GetTickCount64() - openTimeMs` and copy/scale it. On close, free the buffer (`GifAnimation::Clear()`).
 
-### 5.10. Прочие «DON'T»
+### 5.10. Other "DON'T"s
 
-- **Не вызывать `DSurface::Lock` без проверки на `NULL`**: в полноэкранном режиме без фокуса он возвращает `NULL`.
-- **Не рисовать оверлей при закрытом гайде**: `OverlayDraw` вызывается только при `OverlayActive()`, иначе можно случайно испортить кадр (в т.ч. нижнюю панель).
-- **Не забывать `Flag_To_Redraw(GS_REDRAW_ALL)`** после закрытия: оверлей рисовался поверх готового кадра, и без перерисовки его след останется на экране.
-- **Не ставить хуки под loader lock**: `Bootstrap` выполняется в отдельном потоке, созданном из `DllMain`.
-- **Не хардкодить `X` в текстах**: подсказки в чате и внизу окна берут имя клавиши из `g_cfg.keyName`; в `[GI] Text` пример текста тоже нужно обновлять вручную при смене клавиши.
-- **Не забывать `gdi32` в линковке** при использовании GDI-функций.
+- **Do not call `DSurface::Lock` without a `NULL` check**: in fullscreen without focus it returns `NULL`.
+- **Do not draw the overlay when the guide is closed**: `OverlayDraw` is called only when `OverlayActive()` is true, otherwise it can corrupt the frame (including the bottom panel).
+- **Do not forget `Flag_To_Redraw(GS_REDRAW_ALL)`** after closing: the overlay was drawn over a finished frame, and without a redraw its trace stays on screen.
+- **Do not install hooks under the loader lock**: `Bootstrap` runs in a separate thread created from `DllMain`.
+- **Do not hardcode `X` in texts**: the chat and bottom hints take the key name from `g_cfg.keyName`; the example text in `[GI] Text` must also be updated by hand when the key changes.
+- **Do not forget `gdi32` in the linker** when using GDI functions.
 
 ---
 
-## 6. Чек-лист диагностики
+## 6. Troubleshooting checklist
 
-Если плагин не работает в новом окружении, идите по цепочке сверху вниз.
+If the plugin does not work in a new environment, follow the chain from top to bottom.
 
 1. **`syringe.log`**
-   - В `arguments = ...` есть `-i=UnitGuides.dll`?
-   - Есть `Searching for DLLs matching "UnitGuides.dll"...` и `Recognized DLL: "UnitGuides.dll"`?
-   - Нет ли `Exception` с кодом, отличным от штатного `0x406D1388` (имя потока)?
-   - Процесс завершился с `exit code 0`?
-2. **`UnitGuides.log`** (рядом с DLL)
-   - `bootstrap start` и `bootstrap done` есть?
+   - Is `-i=UnitGuides.dll` present in `arguments = ...`?
+   - Are `Searching for DLLs matching "UnitGuides.dll"...` and `Recognized DLL: "UnitGuides.dll"` present?
+   - Is there any `Exception` with a code other than the normal `0x406D1388` (thread name)?
+   - Did the process exit with `exit code 0`?
+2. **`UnitGuides.log`** (next to the DLL)
+   - Are `bootstrap start` and `bootstrap done` present?
    - `config: enabled=1 key=Alt (vk=0x12)`?
-   - `guide loaded: type=E1 section=[GI] ...` и `guides loaded: 1`?
-   - `hook installed:` для всех четырёх хуков: `HouseClass::Begin_Production`, `Keyboard_Process`, `GScreenClass::Render`, `GScreenClass::Blit_Display`?
-   - Если `signature MISMATCH` — проверьте, не появились ли новые хуки других DLL внутри первых 13 байт функций (см. 5.3).
-3. **Заказ юнита**
-   - После заказа GI в логе должна быть строка `order: type=E1 id=0 guide=[GI] hint shown` (или `order: type=... (no guide)` для юнита без гайда).
-   - Если строки нет — проверьте, что заказ идёт через `HouseClass::Begin_Production`, и что `Fetch_Techno_Type` вызывается как `__fastcall` (см. 5.4).
-   - В чате должна появиться подсказка «Вы заказали GI, нажмите Alt для гайда».
-4. **Нажатие хоткея**
-   - `guide opened: E1 (hotkey), hold=1, gifFrames=N` — окно открылось, пауза взята.
-   - `gif: loaded ... frames` — GIF декодирован; при ошибке `gif: file not found` / `cannot decode` окно всё равно откроется без картинки.
-   - `surface format: bpp=2 shifts ...` — формат поверхности определён.
-5. **Закрытие**
-   - `guide closed (hotkey), hold=0, gifFreed=1` — пауза снята, буфер GIF освобождён.
-6. **Если окно не появилось, а `guide opened` есть**
-   - Проверьте, что `GScreenClass::Blit_Display` захукан и `OverlayActive()` возвращает true.
-   - Проверьте формат поверхности (`bpp=2` или `4`) и что `DSurface::Lock` не возвращает `NULL`.
-   - Проверьте, что `GameInFocus` не мешает опросу клавиши (в логе `Alt` должен ловиться и через `Keyboard_Process`, и через `GuideOnRenderTick`).
+   - `guide loaded: type=E1 section=[GI] ...` and `guides loaded: 1`?
+   - `hook installed:` for all four hooks: `HouseClass::Begin_Production`, `Keyboard_Process`, `GScreenClass::Render`, `GScreenClass::Blit_Display`?
+   - If there is `signature MISMATCH` — check whether new hooks from other DLLs appeared inside the first 13 bytes of the functions (see 5.3).
+3. **Unit order**
+   - After ordering a GI, the log must show `order: type=E1 id=0 guide=[GI] hint shown` (or `order: type=... (no guide)` for a unit without a guide).
+   - If the line is missing — check that the order goes through `HouseClass::Begin_Production` and that `Fetch_Techno_Type` is called as `__fastcall` (see 5.4).
+   - The chat must show the hint "You ordered GI, press Alt for the guide".
+4. **Hotkey press**
+   - `guide opened: E1 (hotkey), hold=1, gifFrames=N` — the window opened and the pause was taken.
+   - `gif: loaded ... frames` — the GIF was decoded; on error `gif: file not found` / `cannot decode`, the window still opens without the image.
+   - `surface format: bpp=2 shifts ...` — the surface format was detected.
+5. **Close**
+   - `guide closed (hotkey), hold=0, gifFreed=1` — the pause was released and the GIF buffer was freed.
+6. **If the window did not appear but `guide opened` is present**
+   - Check that `GScreenClass::Blit_Display` is hooked and `OverlayActive()` returns true.
+   - Check the surface format (`bpp=2` or `4`) and that `DSurface::Lock` does not return `NULL`.
+   - Check that `GameInFocus` does not block key polling (the log must show `Alt` caught through both `Keyboard_Process` and `GuideOnRenderTick`).
 
 ---
 
-## Приложение: быстрый справочник команд
+## Appendix: quick command reference
 
 ```bat
-:: Сборка DLL (x86 Release) и копирование в корень репозитория
+:: Build the DLL (x86 Release) and copy it to the repository root
 UnitGuides\build.bat
 
-:: Проверка экспорта и зависимостей
+:: Check exports and dependencies
 objdump -p UnitGuides.dll | findstr /i "DLL Name"
 ```
 
-Файлы, которые нужно синхронизировать с игровой папкой (`D:\Games\Red Alert 2 LuaAPI\`):
+Files to sync with the game folder (`D:\Games\Red Alert 2 LuaAPI\`):
 
 - `UnitGuides.dll`
 - `UnitGuides.ini`
 - `guides\*.gif`
 
-Конфиги лаунчера, куда прописывается `-i=UnitGuides.dll`:
+Launcher configs that need `-i=UnitGuides.dll`:
 
 - `Resources\ClientDefinitions.ini` → `ExtraCommandLineParams`
-- `client-package\Resources\ClientDefinitions.ini` → `ExtraCommandLineParams` (источник для `deploy-client.ps1`)
+- `client-package\Resources\ClientDefinitions.ini` → `ExtraCommandLineParams` (source for `deploy-client.ps1`)
 - `launcher_config.json` → `SyringeArgs`
