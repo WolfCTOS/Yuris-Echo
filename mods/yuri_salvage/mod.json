@@ -1,0 +1,10 @@
+{
+  "id": "yuri_salvage",
+  "name": "Yuri Vehicle Salvage (Disassemble for Credits)",
+  "version": "1.0.0",
+  "description": "When a configured salvage unit destroys an enemy vehicle, the owning house receives a credit refund based on the target's build cost. Death detection uses ID-diff scans (OnUnitDestroyed is not dispatched in this build).",
+  "requires": ["LuaAPI 0.3.0"],
+  "rules": "rulesmd.ini unit types referenced by SALVAGE_UNITS",
+  "keys": "",
+  "conflicts": []
+}
