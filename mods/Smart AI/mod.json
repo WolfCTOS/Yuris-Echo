@@ -1,21 +1,9 @@
 {
-  "id": "Smart AI",
-  "name": "Smart AI",
-  "version": "0.2.0",
-  "description": "ИИ-командир поверх LuaAPI: находит боевые юниты каждого ИИ-дома, выбирает самого слабого врага и постоянно отдаёт Attack по МСЦ и производству, сносит оборону, ведёт артиллерийскую подготовку и держит экономику. Стили: Allied — технологично, Soviet — агрессивно, Yuri — асимметрично. Игрока-наблюдателя не трогает.",
-  "requires": [
-    "LuaAPI 0.2.0"
-  ],
-  "entry": "smartai.lua",
-  "rules": "rulesmd.ini [Countries] (имена домов) + типы зданий/юнитов; API: World.GetBuildings/GetUnits, unit:Attack/GetTarget/GetKind, house:AddCredits, unit:TakeDamage",
-  "keys": "P — подробный лог в чат",
-  "conflicts": [
-    "Sector — оба командуют юнитами ИИ; директор Sector перебивает приказы Smart AI на простаивающих юнитах"
-  ],
-  "load": {
-    "folder": "mods/Smart AI",
-    "main": "main.lua",
-    "active": true,
-    "note": "включается строкой Smart AI в mods/active_mods.txt"
-  }
+  "id": "smart_ai",
+  "name": "Smart AI Commander",
+  "version": "0.4.0",
+  "author": "NiTeMind",
+  "description": "Dynamic base flank defense and threat response",
+  "description_ru": "Динамическая оборона флангов базы и реакция на угрозы",
+  "conflicts": []
 }
