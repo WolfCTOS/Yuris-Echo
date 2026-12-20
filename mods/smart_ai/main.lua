@@ -1,17 +1,76 @@
--- Version- Alpha 0.3.0
+-- Version- Alpha 0.4.0
+--
+-- MODULE MAP (Alpha 0.3.0):
+--   * BuildDirector      - base construction decisions (AI.QueueBuilding;
+--                          SetConstructionControl owned by ONE shared gate)
+--   * ProductionDirector - land/air unit production (AI.BeginUnitProduction,
+--                          AI.BeginInfantryProduction, AI.BeginAircraftProduction)
+--                          plus naval queueing through AI.QueueUnit
+--   * AttackDirector     - adaptive attack waves (gather -> launch)
+--   * NavalDirector      - existing-ship command (deny / own-defense / bombard)
+--   * EarlyWarning       - outer-ring approach detection + proactive intercept
+--   * Officer/Commander  - point defense, rally, recall, raid, escort, hero,
+--                          miner, garrison, capture assets, superweapons
+--
+-- Frame-to-second comments in this file assume 30 logic frames per second
+-- (repo docs: default skirmish/multiplayer GameSpeed is 30 FPS; CnCNet's
+-- maxgameticks cap may allow up to 60 FPS and MAX can run faster).
 local util = require("framework.util")
 local ForceGroup = require("framework.force_group")
 local Tactical = require("framework.tactical")
 
 local SmartAI = {}
 
+-- Shared tables stored on SmartAI (the main chunk is at Lua's 200-local
+-- limit; new state must live in closures or on this table).
+SmartAI._SW_TYPES = {
+    GAWEAT = true, GACSPH = true, NAMISL = true, NAIRON = true,
+    YAGNTC = true, YAPPET = true,
+}
+-- Verified garrisonable structures (rulesmd.ini: NABNKR has
+-- CanBeOccupied=yes; BUNKER/NAPILL are kept as harmless legacy aliases).
+SmartAI._GARRISON_TYPES = {
+    BUNKER = true, NAPILL = true, GAPILL = true, NABNKR = true,
+}
+SmartAI._earlyWarnHeld = {}
+SmartAI._swSquadHeld = {}
+SmartAI._assignedSet = {}
+SmartAI._unitById = {}
+SmartAI._bldById = {}
+SmartAI._yardWin = {}
+SmartAI._controlActive = {}
+SmartAI._garrisonHeld = {}
+
+-- Core base buildings exclude captured neutral/tech (CA*) structures unless
+-- the house has no non-CA buildings left. Used to keep far-forward derricks
+-- from freezing macro / draining the main army.
+function SmartAI.isCoreBaseBuilding(b, hasNonCA)
+    if not b then return false end
+    local t = b.t
+    if type(t) ~= "string" then
+        if type(b.type) == "string" then t = b.type
+        elseif type(b.GetTypeName) == "function" then
+            local ok, v = pcall(b.GetTypeName, b)
+            if ok and type(v) == "string" then t = v end
+        end
+    end
+    if type(t) ~= "string" then return true end
+    if t:sub(1, 2) == "CA" then
+        if hasNonCA == false then return true end
+        return false
+    end
+    return true
+end
+
 -- CORE PRINCIPLE (M2, 2026-09-25 — read before extending this mod):
 -- SmartAI does not create the battlefield situation it reacts to.
 -- It exploits the battlefield situation created by the existing game AI.
 --
 -- Consequences for every future check:
---   * No production/spawns (AI.QueueUnit is BLOCKED live; zero SpawnUnit
---     in this file — verified by grep). We command existing units only.
+--   * No spawns (zero SpawnUnit in this file). Production is limited to
+--     the Director modules above: AI.QueueBuilding for base construction,
+--     AI.Begin*Production for land/air units, and AI.QueueUnit for the
+--     naval queue only (the legacy naval path that reaches shipyards).
 --   * No order lease (vanilla re-selects eventually). We issue transition-
 --     only orders + cooldowns and measure persistence via readback, never
 --     assume it. Fighting units are NEVER yanked.
@@ -75,6 +134,8 @@ local PRESETS = {
     easy = {
         scan = 60,
         rallyEvery = 300,
+        directors = false,
+        earlyWarn = false,
         guard = false, escort = false, garrison = false,
         recall = false, defense = false, raid = false,
         hero = true, heroLeash = 8, heroEvery = 900, heroRetreat = false,
@@ -82,6 +143,10 @@ local PRESETS = {
     medium = {
         scan = 30,
         rallyEvery = 150,
+        directors = true,
+        earlyWarn = true,
+        approachR = 36, approachConfirmN = 2, approachClearN = 4,
+        approachMinSev = 2.0, approachDefendersN = 3, approachMaxDefenders = 6,
         guard = true, escort = true, garrison = true,
         recall = true, defense = true, raid = true, radevac = true,
         buildlaw = true, miner = true, hero = true,
@@ -94,6 +159,10 @@ local PRESETS = {
     hard = {
         scan = 15,
         rallyEvery = 90,
+        directors = true,
+        earlyWarn = true,
+        approachR = 44, approachConfirmN = 1, approachClearN = 6,
+        approachMinSev = 1.5, approachDefendersN = 4, approachMaxDefenders = 8,
         guard = true, escort = true, garrison = true,
         recall = true, defense = true, raid = true, radevac = true,
         buildlaw = true, miner = true, hero = true,
@@ -209,7 +278,7 @@ local CAPTURE_THREATS = {
 
 local THREAT_RADIUS = 9        -- mind-control engagement envelope class
 local HOLD_RADIUS = 4          -- with-group distance: no lone exposure
-local REORDER_EVERY = 600      -- refresh pullback at most every ~10 s
+local REORDER_EVERY = 600      -- refresh pullback at most every ~20 s (30 fps)
 
 local guardState = {}          -- unitId -> { threatened = bool, orderedFrame = n }
 local seenOwner = {}           -- unitId -> ownerName (flip observation only)
@@ -286,9 +355,29 @@ local function isPrecious(u)
     return u.vet ~= "rookie" or (u.vetProgress or 0) >= VALOR_KEEP
         or T3_TYPES[u.t] == true
 end
-local DEFENSE_TYPES = { BUNKER = true, NAPILL = true, GAPILL = true }
+-- Base-defense scoring set (verified rulesmd.ini IDs): NALASR Sentry Gun,
+-- GAPILL Pill Box, YAGGUN Gattling Cannon, NAFLAK Flak Cannon, TESLA Tesla
+-- Coil, ATESLA Prism Cannon, NASAM Patriot, GTGCAN Grand Cannon, NABNKR
+-- Battle Bunker, NATBNK Tank Bunker. Garrisonable structures live in
+-- SmartAI._GARRISON_TYPES (split from base-defense scoring).
+local DEFENSE_TYPES = {
+    NALASR = true, GAPILL = true, YAGGUN = true, NAFLAK = true,
+    TESLA = true, ATESLA = true, NASAM = true, GTGCAN = true,
+    NABNKR = true, NATBNK = true,
+}
 local HARVESTER_TYPES = { SMIN = true, HARV = true, CMIN = true }
 local MCV_TYPES = { AMCV = true, SMCV = true, YMCV = true }
+-- Military naval types (movement-zone ships). Land layers must never
+-- draft these (they cannot path ashore; goal doc: water/land estimates
+-- stay unmixed). The Naval Director (below, after AttackDirector) is
+-- their only SmartAI commander. IDs = NAVAL_PROBE_TYPES census set.
+-- Stored on SmartAI (not a file local): the main chunk is exactly at
+-- Lua's 200-local limit, one more local breaks compilation at line ~1549.
+SmartAI._NAVAL_TYPES = {
+    SUB = true, HYD = true, BSUB = true, SAPC = true, SQD = true,
+    DRED = true, AEGIS = true, DLPH = true, DEST = true, LCRF = true,
+    CARRIER = true, YHVR = true, CDEST = true,
+}
 
 -- Production anchors for strategic-defeat detection (Phase 1).
 -- Source tags: [LIVE] = seen in live [SMARTAI][BASE] lines; others are
@@ -382,13 +471,12 @@ local RALLY_THREAT_R = 10
 local RALLY_THREAT_R2 = RALLY_THREAT_R * RALLY_THREAT_R
 
 -- M2-C3 raider force: economy snipe values (data, not branches).
--- Refinery/power/tech IDs INI-confirmed (NAREFN/GAREFN, NAPOWR/GAPOWR,
--- NATECH/GATECH); Yuri economy IDs unknown — omitted, never invented.
--- NAFLAK (Flak cannon) live-observed; pillbox/sentry are screen-only
--- defense types shared with the garrison table.
-local RAID_REFINERY = { NAREFN = true, GAREFN = true }
-local RAID_POWER = { NAPOWR = true, GAPOWR = true }
-local RAID_TECH = { NATECH = true, GATECH = true }
+-- Refinery/power/tech IDs verified in rulesmd.ini: NAREFN/GAREFN/YAREFN,
+-- NAPOWR/GAPOWR/YAPOWR, NATECH/GATECH/YATECH. NAFLAK (Flak cannon) is a
+-- verified base-defense building.
+local RAID_REFINERY = { NAREFN = true, GAREFN = true, YAREFN = true }
+local RAID_POWER = { NAPOWR = true, GAPOWR = true, YAPOWR = true }
+local RAID_TECH = { NATECH = true, GATECH = true, YATECH = true }
 local RAID_AA_BUILDING = { NAFLAK = true }
 
 -- Prefixed IDs (e.g. RAZER-NAREFN on modded maps): match exact or
@@ -742,7 +830,7 @@ local BUILDLAW = {
 }
 
 -- Tunable grace window (frames). Test override path; live default below.
-SmartAI.BUILDLAW_GRACE = 1800 -- 30s: pre-placed inventory is never sold
+SmartAI.BUILDLAW_GRACE = 1800 -- 60s at 30 fps: pre-placed inventory is never sold
 -- Sell cap per (house, type) per match. Bounds rebuild loops: without
 -- it, an AI stuck re-cheating one type would be taxed forever and never
 -- progress. After the cap the type is left standing + logged once.
@@ -817,7 +905,10 @@ end
 -- Prerequisite line — freely rebuildable, exempt by design, verified
 -- 2026-10-01). Units cannot be sold, so the enforcement is destruction
 -- via the native damage pipeline (no attacker, no refund, no bounty —
--- damage events are unwired). Scope is deliberately ONE unit family:
+-- damage events are unwired). NOTE (Alpha 0.3.0): Techno:TakeDamage is
+-- removed from the public API, so orderDestroy() always returns false and
+-- the MCVLAW destroy path is INACTIVE; the rule/state tracking stays for
+-- when a damage binding returns. Scope is deliberately ONE unit family:
 -- combat units are never policed (killing armies = griefing).
 -- Rule: never-had (no depot type EVER seen for that house) + birth>1 +
 -- grace + cap + MOBILE only (a deployed MCV is someone's base — skip
@@ -902,6 +993,17 @@ local function officerReset()
     surrendered = {}
     houseParamsCache = {}
     aiHousesCache = {}
+    SmartAI._earlyWarnHeld = {}
+    SmartAI._swSquadHeld = {}
+    SmartAI._assignedSet = {}
+    SmartAI._unitById = {}
+    SmartAI._bldById = {}
+    SmartAI._yardWin = {}
+    SmartAI._controlActive = {}
+    SmartAI._garrisonHeld = {}
+    if SmartAI.EarlyWarning and SmartAI.EarlyWarning.reset then
+        SmartAI.EarlyWarning.reset()
+    end
 end
 
 -- Coordination: units the Officer is actively handling (escort bodyguards,
@@ -915,26 +1017,39 @@ local function isOfficerAssigned(id)
     -- table: the main chunk already exhausts its 200-local budget).
     local ah = SmartAI._attackHeld
     if ah and ah[id] then return true end
+    local ewh = SmartAI._earlyWarnHeld
+    if ewh and ewh[id] then return true end
+    local swh = SmartAI._swSquadHeld
+    if swh and swh[id] then return true end
     local gs = guardState[id]
     if gs and gs.threatened then return true end
     if defenseState[id] then return true end
     if heroState[id] then return true end -- HERO-held: every layer stands off
+    -- Cached escort/raid membership (rebuilt once per tick; updated when
+    -- those roles change) avoids looping both tables per unit.
+    local aset = SmartAI._assignedSet
+    if aset and aset[id] then return true end
+    if minerState[id] then return true end -- kicked miner: rally stands off
+    return false
+end
+
+-- Rebuild the cached escort/raid membership set once per tick (and after
+-- role changes). Dynamic tables (defenseState/heroState/minerState/guardState
+-- and the director hold sets) are still checked live in isOfficerAssigned.
+SmartAI.rebuildAssignedSet = function()
+    local set = {}
     for _, st in pairs(escortState) do
-        if not st.standDown then
-            for _, gid in ipairs(st.guards) do
-                if gid == id then return true end
-            end
+        if not st.standDown and st.guards then
+            for _, gid in ipairs(st.guards) do set[gid] = true end
         end
     end
     for _, rst in pairs(raidState) do
         if rst.members then
-            for _, mid in ipairs(rst.members) do
-                if mid == id then return true end
-            end
+            for _, mid in ipairs(rst.members) do set[mid] = true end
         end
     end
-    if minerState[id] then return true end -- kicked miner: rally stands off
-    return false
+    SmartAI._assignedSet = set
+    return set
 end
 
 -- Like isOfficerAssigned, but the miner's own assignees don't block
@@ -944,23 +1059,15 @@ end
 -- Every other layer's claim is still honored: a miner drafted by
 -- point defense mid-intercept is never yanked back.
 local function officerHeldElsewhere(id)
+    local ewh = SmartAI._earlyWarnHeld
+    if ewh and ewh[id] then return true end
+    local swh = SmartAI._swSquadHeld
+    if swh and swh[id] then return true end
     local gs = guardState[id]
     if gs and gs.threatened then return true end
     if defenseState[id] then return true end
-    for _, st in pairs(escortState) do
-        if not st.standDown then
-            for _, gid in ipairs(st.guards) do
-                if gid == id then return true end
-            end
-        end
-    end
-    for _, rst in pairs(raidState) do
-        if rst.members then
-            for _, mid in ipairs(rst.members) do
-                if mid == id then return true end
-            end
-        end
-    end
+    local aset = SmartAI._assignedSet
+    if aset and aset[id] then return true end
     return false
 end
 
@@ -1022,6 +1129,13 @@ local function dist2(ax, ay, bx, by)
 end
 
 local function findSnap(list, id)
+    -- O(1) path for this tick's snapshot lists (maps built once in Update).
+    if list == SmartAI._unitsRef and SmartAI._unitById then
+        return SmartAI._unitById[id]
+    end
+    if list == SmartAI._bldRef and SmartAI._bldById then
+        return SmartAI._bldById[id]
+    end
     for _, e in ipairs(list) do
         if e.id == id then return e end
     end
@@ -1439,7 +1553,7 @@ local function c4diagScan(units, home, aiHouse, P, allied)
     local r2 = P.intruderR * P.intruderR
     local d = {
         cands = #units, home = #home, R = P.intruderR, R2 = r2,
-        own = 0, allied = 0, neutral = 0, civil = 0,
+        own = 0, allied = 0, neutral = 0, civil = 0, naval = 0,
         kindIn = 0, kind = 0, nopos = 0,
         pass = 0, distRej = 0, distPass = 0,
         intr = 0, kindsRej = {}, samples = {}, coordSamples = 0,
@@ -1471,6 +1585,8 @@ local function c4diagScan(units, home, aiHouse, P, allied)
             why = "NEUTRAL"
         elseif util.CIVIL_TYPES[u.t] then
             why = "CIVIL"
+        elseif typeIn(SmartAI._NAVAL_TYPES, u.t) then
+            why = "NAVAL"
         elseif not DEFENSE_KINDS[u.k] then
             why = "KIND"
         elseif not u.hasPos then
@@ -1485,6 +1601,8 @@ local function c4diagScan(units, home, aiHouse, P, allied)
                 d.neutral = d.neutral + 1
             elseif why == "CIVIL" then
                 d.civil = d.civil + 1
+            elseif why == "NAVAL" then
+                d.naval = d.naval + 1
             elseif why == "KIND" then
                 d.kind = d.kind + 1
                 local kk = tostring(u.k)
@@ -1499,12 +1617,15 @@ local function c4diagScan(units, home, aiHouse, P, allied)
             end
         else
             d.pass = d.pass + 1
-            local bestB, bestD2
+            local bestB, bestD2, passDist = nil, nil, false
             for _, b in ipairs(home) do
+                local lim2 = r2
+                if typeIn(SmartAI._SW_TYPES, b.t) then lim2 = lim2 * 2.25 end
                 local dd = dist2(u.x, u.y, b.x, b.y)
+                if dd <= lim2 then passDist = true end
                 if not bestD2 or dd < bestD2 then bestB, bestD2 = b, dd end
             end
-            if bestD2 and bestD2 <= r2 then
+            if passDist then
                 d.distPass = d.distPass + 1
             else
                 d.distRej = d.distRej + 1
@@ -1522,7 +1643,7 @@ local function c4diagScan(units, home, aiHouse, P, allied)
             end
         end
     end
-    d.kindIn = d.cands - d.own - d.allied - d.neutral - d.civil
+    d.kindIn = d.cands - d.own - d.allied - d.neutral - d.civil - d.naval
     if d.home == 0 then
         d.note = "NO_HOME_BUILDINGS"
     elseif d.pass == 0 then
@@ -1583,7 +1704,7 @@ local function c4diagLine(frame, aiName, d)
     end
     return string.format(
         "house=%s home=%d units=%d R=%s R2=%s cands=%d "
-            .. "own=%d allied=%d neutral=%d civil=%d kindIn=%d kind=%d nopos=%d "
+            .. "own=%d allied=%d neutral=%d civil=%d naval=%d kindIn=%d kind=%d nopos=%d "
             .. "pass=%d distRej=%d distPass=%d intr=%d kindsRej={%s} note=%s "
             .. "mismatch=%s "
             .. "ownTotal=%d ownIdle=%d ownOfficerHeld=%d ownKindRejected=%d "
@@ -1591,13 +1712,71 @@ local function c4diagLine(frame, aiName, d)
             .. "claimDenied=%d orderFail=%d actKindRej={%s} actNonGroundRej={%s} "
             .. "actRan=%s actNote=%s",
         tostring(aiName), d.home, d.cands, tostring(d.R), tostring(d.R2), d.cands,
-        d.own, d.allied, d.neutral, d.civil, d.kindIn, d.kind, d.nopos,
+        d.own, d.allied, d.neutral, d.civil, d.naval, d.kindIn, d.kind, d.nopos,
         d.pass, d.distRej, d.distPass, d.intr, table.concat(kr, ","),
         tostring(d.note), tostring(d.distPass ~= d.intr),
         a.ownTotal, a.ownIdle, a.ownOfficerHeld, a.ownKindRejected,
         a.ownNonGround, a.ownNoPos, a.ownEligible, a.inAssignR,
         a.claimDenied, a.orderFail, table.concat(akr, ","),
         table.concat(agr, ","), tostring(a.ran), actNote)
+end
+
+-- === SHARED CONSTRUCTION CONTROL GATE =====================================
+-- One owner for AI.SetConstructionControl per house per tick. Preserves the
+-- vanilla yard window: a yard built under construction control arrives with
+-- Factory==nullptr, so vanilla keeps building until a yard stands AND ships
+-- have been seen (anti-flap 18000f after the fleet dies), or frame >= 180000.
+SmartAI.constructionControlActive = function(frame, h, units, buildings)
+    if type(AI) ~= "table" or type(AI.SetConstructionControl) ~= "function" then
+        SmartAI._controlActive[h] = false
+        return false
+    end
+    if not paramsFor(h).directors then
+        SmartAI._controlActive[h] = false
+        return false
+    end
+    local st = SmartAI._yardWin[h]
+    if not st then
+        st = { shipsSeen = false, zeroSince = nil, yardWindow = nil }
+        SmartAI._yardWin[h] = st
+    end
+    local hasYard = false
+    for _, e in ipairs(buildings) do
+        if e.oh == h then
+            local key = e.t:match("%-(.+)$") or e.t
+            if key == "GAYARD" or key == "NAYARD" or key == "YAYARD" then
+                hasYard = true; break
+            end
+        end
+    end
+    local hasShips = false
+    for _, e in ipairs(units) do
+        if e.oh == h and typeIn(SmartAI._NAVAL_TYPES, e.t) then
+            hasShips = true; break
+        end
+    end
+    if hasShips then
+        st.shipsSeen = true; st.zeroSince = nil
+    elseif st.shipsSeen and not st.zeroSince then
+        st.zeroSince = frame
+    end
+    local fleetGoneLong = st.zeroSince and (frame - st.zeroSince >= 18000)
+    local active = (hasYard and st.shipsSeen and not fleetGoneLong)
+        or frame >= 180000
+    if active then
+        if st.yardWindow then
+            st.yardWindow = nil
+            dlog("NAVAL_VANILLA", frame, string.format(
+                "house=%s release=false yard=%s ships=%s", tostring(h:GetName()),
+                tostring(hasYard), tostring(hasShips)))
+        end
+    elseif not st.yardWindow then
+        st.yardWindow = true
+        dlog("NAVAL_VANILLA", frame, string.format(
+            "house=%s release=true reason=no_yard_or_ships", tostring(h:GetName())))
+    end
+    SmartAI._controlActive[h] = active
+    return active
 end
 
 -- === CONSTRUCTION DIRECTOR ================================================
@@ -1646,7 +1825,18 @@ local BUILD_PLAN = {
     { role = "refinery", want = 2, types = { "NAREFN", "GAREFN", "YAREFN" } },
     { role = "war",      want = 1, types = { "NAWEAP", "GAWEAP", "YAWEAP" } },
     { role = "power",    want = 3, types = BUILD_POWER_TYPES },
-    { role = "radar",    want = 1, types = { "NARADR", "GAAIRC", "YAGRND" } },
+    { role = "radar",    want = 1, types = { "NARADR", "GAAIRC", "NAPSIS" } },
+    -- Aircraft factory: GAAIRC is the only airfield building type in
+    -- the rules (broad Owner incl. Soviet/Yuri houses); without it no
+    -- aircraft (ORCA/ZEP) ever becomes buildable (live 2026-12-14:
+    -- zero BUILD_AIR all match despite lab standing).
+    { role = "airfield", want = 1, types = { "GAAIRC" } },
+    -- NO naval yard row here on purpose: a yard queued under construction
+    -- control is built factory-less by this engine build (live diag
+    -- 2026-12-13: NAYARD Factory==nullptr forever, ships impossible).
+    -- The yard is built by VANILLA during the release window (see the
+    -- shared SetConstructionControl gate in Update); it arrives with
+    -- its ship factory, and only then does control get retaken.
     { role = "tech",     want = 1, types = { "NATECH", "GATECH", "YATECH" } },
     { role = "superweapon", want = 1, types = BUILD_SW_TYPES },
     { role = "superweapon", want = 2, types = BUILD_SW_TYPES },
@@ -1665,6 +1855,8 @@ local function buildRoleCount(list, counts)
     for _, t in ipairs(list) do n = n + (counts[t] or 0) end
     return n
 end
+
+SmartAI._BUILD_PLAN = BUILD_PLAN
 
 local BUILD_MAX_DEPTH = 6
 
@@ -1739,12 +1931,11 @@ local function buildPick(h, counts, buildable)
     return nil
 end
 
-local function buildDirectorTick(frame, aiHouses, units, buildings)
+local function buildDirectorTick(frame, aiHouses, units, buildings, tryClaim)
     if not BUILD_ENABLED then return end
-    if type(AI) ~= "table" or type(AI.SetConstructionControl) ~= "function" then return end
 
     for _, h in ipairs(aiHouses) do
-        if not surrendered[h] then
+        if not surrendered[h] and paramsFor(h).directors then
             local st = bdState[h]
             if not st then
                 st = { last = frame - BUILD_DECIDE_EVERY,
@@ -1752,16 +1943,18 @@ local function buildDirectorTick(frame, aiHouses, units, buildings)
                     attempts = {} }
                 bdState[h] = st
             end
+            -- Control is refreshed by ONE shared gate in Update
+            -- (SmartAI.constructionControlActive). Never queue buildings
+            -- while vanilla owns construction.
+            local controlActive = SmartAI._controlActive[h] == true
 
-            -- Refresh every scan: cheap flag, keeps the C++ TTL alive.
-            pcall(AI.SetConstructionControl, h, true)
-
-            -- We replaced the vanilla base update: MCV deployment is ours now.
+            -- We replaced the vanilla base update: MCV deployment is ours now
+            -- (only while SmartAI actually owns construction).
             local hasCY = false
             for _, e in ipairs(buildings) do
                 if e.oh == h and typeIn(ANCHOR_MCV, e.t) then hasCY = true; break end
             end
-            if not hasCY then
+            if controlActive and not hasCY then
                 for _, e in ipairs(units) do
                     if e.oh == h and e.k == "unit" and typeIn(ANCHOR_MCV, e.t) then
                         local okC, can = pcall(e.u.CanDeployNow, e.u)
@@ -1771,7 +1964,7 @@ local function buildDirectorTick(frame, aiHouses, units, buildings)
                 end
             end
 
-            if frame - st.last >= BUILD_DECIDE_EVERY then
+            if controlActive and frame - st.last >= BUILD_DECIDE_EVERY then
                 local prog
                 pcall(function() prog = AI.GetConstructionProgress(h) end)
                 local busy = prog and prog.busy == true
@@ -1933,10 +2126,15 @@ local function buildDirectorTick(frame, aiHouses, units, buildings)
             if frame - (st.swSquadLast or 0) >= BUILD_DECIDE_EVERY then
                 st.swSquadLast = frame
                 if not st.swSquad then st.swSquad = {} end
+                if not SmartAI._swSquadHeld then SmartAI._swSquadHeld = {} end
                 local alive = {}
-                for _, e in ipairs(units) do alive[e.id] = true end
+                for _, e in ipairs(units) do alive[e.id] = e end
                 for id in pairs(st.swSquad) do
-                    if not alive[id] then st.swSquad[id] = nil end
+                    local ae = alive[id]
+                    if not ae or ae.oh ~= h or ae.attacking == true then
+                        st.swSquad[id] = nil
+                        SmartAI._swSquadHeld[id] = nil
+                    end
                 end
 
                 local targetB, targetSW = nil, nil
@@ -1990,10 +2188,14 @@ local function buildDirectorTick(frame, aiHouses, units, buildings)
                     end
 
                     local cands = {}
+                    local swHeld = SmartAI._swSquadHeld
                     for _, e in ipairs(units) do
                         if e.oh == h and e.hasPos
                             and (e.k == "unit" or e.k == "infantry")
-                            and not HARVESTER_TYPES[e.t] and not MCV_TYPES[e.t]
+                            and not HARVESTER_TYPES[e.t] and not SmartAI._NAVAL_TYPES[e.t] and not MCV_TYPES[e.t]
+                            and not HERO_TYPES[e.t] and not ARTILLERY_TYPES[e.t]
+                            and not SmartAI._earlyWarnHeld[e.id]
+                            and (swHeld[e.id] or not isOfficerAssigned(e.id))
                             and (e.idle or e.attacking == false) then
                             cands[#cands + 1] = e
                         end
@@ -2009,9 +2211,11 @@ local function buildDirectorTick(frame, aiHouses, units, buildings)
                     for i = 1, math.min(SW_SQUAD_N, #cands) do
                         local e = cands[i]
                         local mem = st.swSquad[e.id]
-                        if not (mem and dist2(e.x, e.y, mem.x, mem.y) <= 4) then
-                            if orderMoveTracked(e, tx, ty, "SW_SQUAD", frame) then
+                        if not (mem and dist2(e.x, e.y, tx, ty) <= 4) then
+                            if tryClaim and tryClaim(e.id, "SW_SQUAD")
+                                and orderMoveTracked(e, tx, ty, "SW_SQUAD", frame) then
                                 st.swSquad[e.id] = { x = tx, y = ty, frame = frame }
+                                SmartAI._swSquadHeld[e.id] = true
                                 ordered = ordered + 1
                             end
                         end
@@ -2022,6 +2226,9 @@ local function buildDirectorTick(frame, aiHouses, units, buildings)
                             tostring(h:GetName()), targetSW, targetB.t, tx, ty, ordered))
                     end
                 elseif next(st.swSquad) ~= nil then
+                    for id in pairs(st.swSquad) do
+                        SmartAI._swSquadHeld[id] = nil
+                    end
                     st.swSquad = {}
                 end
             end
@@ -2114,37 +2321,95 @@ local function buildDirectorTick(frame, aiHouses, units, buildings)
                     and fullPower() and st.swSquad and next(st.swSquad) ~= nil then
                     local eV, eX, eY = bestCluster(enemyPool)
                     if eX and eV >= 4000 then
-                        local mem = nil
-                        for _, m in pairs(st.swSquad) do mem = m; break end
+                        -- Deterministic source cell: smallest held unit id.
+                        local mem, bestId = nil, nil
+                        for id, m in pairs(st.swSquad) do
+                            if not bestId or id < bestId then
+                                bestId, mem = id, m
+                            end
+                        end
                         if mem and tryFire("ChronoSphereSpecial", mem.x, mem.y) then
                             st.swChronoFiredFrame = sphereRec.readyFrame
                             tryFire("ChronoWarpSpecial", eX, eY)
                         end
+                    else
+                        dlog("SW_FIRE_SKIP", frame, string.format(
+                            "house=%s type=ChronoSphereSpecial reason=no_cluster bestV=%d",
+                            tostring(h:GetName()), eV or 0))
                     end
+                elseif sphereRec and sphereRec.ready == true
+                    and st.swChronoFiredFrame ~= sphereRec.readyFrame
+                    and not fullPower() then
+                    dlog("SW_FIRE_SKIP", frame, string.format(
+                        "house=%s type=ChronoSphereSpecial reason=low_power",
+                        tostring(h:GetName())))
                 end
 
-                -- Iron Curtain: cover densest own combat cluster when
-                -- enemies mass near it.
+                -- Iron Curtain: cover densest own MICRO-cluster when
+                -- enemies mass near it. Rules Range=1.4 cells: scoring by
+                -- the r=10 offensive cluster massively overshoots IC
+                -- coverage (live 2026-12-14: fired at 188,179 onto a
+                -- building footprint, squad units 2-5 cells out got
+                -- nothing). Score candidates by value actually inside
+                -- Range, skip own-building footprint cells, and only
+                -- spend the charge on a genuinely dense covered group.
+                if not firedType and swReady("IronCurtainSpecial") and not fullPower() then
+                    dlog("SW_FIRE_SKIP", frame, string.format(
+                        "house=%s type=IronCurtainSpecial reason=low_power",
+                        tostring(h:GetName())))
+                end
                 if not firedType and swReady("IronCurtainSpecial") and fullPower() then
                     local ownPool = {}
                     for _, e in ipairs(units) do
                         if e.oh == h and e.hasPos
                             and (e.k == "unit" or e.k == "infantry")
-                            and not HARVESTER_TYPES[e.t] and not MCV_TYPES[e.t] then
+                            and not HARVESTER_TYPES[e.t] and not SmartAI._NAVAL_TYPES[e.t] and not MCV_TYPES[e.t] then
                             ownPool[#ownPool + 1] = e
                         end
                     end
-                    local oV, oX, oY = bestCluster(ownPool)
-                    if oX and oV >= 3000 then
+                    local IC_R2 = 2 -- Range 1.4 cells, squared ~= 1.96
+                    local bestV, bestN, bestX, bestY = 0, 0, nil, nil
+                    for _, c in ipairs(ownPool) do
+                        local onBld = false
+                        for _, b in ipairs(buildings) do
+                            if b.oh == h and b.hasPos
+                                and math.abs(b.x - c.x) <= 1 and math.abs(b.y - c.y) <= 1 then
+                                onBld = true; break
+                            end
+                        end
+                        if not onBld then
+                            local v, n = 0, 0
+                            for _, e in ipairs(ownPool) do
+                                if dist2(e.x, e.y, c.x, c.y) <= IC_R2 then
+                                    v = v + (e.cost or 0); n = n + 1
+                                end
+                            end
+                            if v > bestV or (v == bestV and n > bestN) then
+                                bestV, bestN, bestX, bestY = v, n, c.x, c.y
+                            end
+                        end
+                    end
+                    if bestX and bestV >= 2000 and bestN >= 3 then
                         local foeNear = 0
                         for _, e in ipairs(enemyPool) do
-                            if dist2(e.x, e.y, oX, oY) <= 625 then
+                            if dist2(e.x, e.y, bestX, bestY) <= 625 then
                                 foeNear = foeNear + 1
                             end
                         end
-                        if foeNear >= 3 then
-                            tryFire("IronCurtainSpecial", oX, oY)
+                        if foeNear >= 3
+                            and tryFire("IronCurtainSpecial", bestX, bestY) then
+                            dlog("SW_IC", frame, string.format(
+                                "house=%s at=%d,%d covered=%d value=%d foes=%d",
+                                tostring(h:GetName()), bestX, bestY, bestN, bestV, foeNear))
+                        elseif foeNear < 3 then
+                            dlog("SW_FIRE_SKIP", frame, string.format(
+                                "house=%s type=IronCurtainSpecial reason=foeNear=%d bestV=%d bestN=%d",
+                                tostring(h:GetName()), foeNear, bestV, bestN))
                         end
+                    else
+                        dlog("SW_FIRE_SKIP", frame, string.format(
+                            "house=%s type=IronCurtainSpecial reason=no_cluster bestV=%d bestN=%d",
+                            tostring(h:GetName()), bestV or 0, bestN or 0))
                     end
                 end
 
@@ -2157,12 +2422,20 @@ local function buildDirectorTick(frame, aiHouses, units, buildings)
                     local eV, eX, eY = bestCluster(enemyPool)
                     if eX and eV >= 4000 then
                         tryFire("LightningStormSpecial", eX, eY)
+                    else
+                        dlog("SW_FIRE_SKIP", frame, string.format(
+                            "house=%s type=LightningStormSpecial reason=no_cluster bestV=%d",
+                            tostring(h:GetName()), eV or 0))
                     end
                 end
                 if not firedType and swReady("NukeSpecial") then
                     local eV, eX, eY = bestCluster(enemyPool)
                     if eX and eV >= 8000 then
                         tryFire("NukeSpecial", eX, eY)
+                    else
+                        dlog("SW_FIRE_SKIP", frame, string.format(
+                            "house=%s type=NukeSpecial reason=no_cluster bestV=%d",
+                            tostring(h:GetName()), eV or 0))
                     end
                 end
                 if not firedType and swReady("GeneticConverterSpecial") then
@@ -2173,6 +2446,10 @@ local function buildDirectorTick(frame, aiHouses, units, buildings)
                     local eV, eX, eY = bestCluster(infPool)
                     if eX and eV >= 1200 then
                         tryFire("GeneticConverterSpecial", eX, eY)
+                    else
+                        dlog("SW_FIRE_SKIP", frame, string.format(
+                            "house=%s type=GeneticConverterSpecial reason=no_cluster bestV=%d",
+                            tostring(h:GetName()), eV or 0))
                     end
                 end
                 if not firedType and swReady("PsychicDominatorSpecial") then
@@ -2185,6 +2462,10 @@ local function buildDirectorTick(frame, aiHouses, units, buildings)
                     local eV, eX, eY = bestCluster(mobPool)
                     if eX and eV >= 3000 then
                         tryFire("PsychicDominatorSpecial", eX, eY)
+                    else
+                        dlog("SW_FIRE_SKIP", frame, string.format(
+                            "house=%s type=PsychicDominatorSpecial reason=no_cluster bestV=%d",
+                            tostring(h:GetName()), eV or 0))
                     end
                 end
             end
@@ -2212,6 +2493,10 @@ local UNIT_PLAN = {
     { role = "harvester", want = 3, types = { "HARV", "CMIN" } },
     { role = "aa",        want = 2, types = { "HTK", "FV", "YTNK" } },
     { role = "tank",      want = 10, types = { "MTNK", "HTNK", "YTNK", "LTNK" } },
+    -- T3 heavies: buildable-gated per house (engine list after lab);
+    -- without this row PD idles forever once tank want is met and the
+    -- house never fields T3 (live 2026-12-14: lab stood, zero T3 queued).
+    { role = "t3",        want = 3, types = { "APOC", "BFRT", "MGTK", "SREF", "ULASHER" } },
     { role = "harasser",  want = 4, types = { "FV" } },
 }
 
@@ -2224,8 +2509,17 @@ local INF_PLAN = {
 }
 
 local AIR_PLAN = {
-    { role = "air", want = 1, types = { "ORCA", "ZEP" } },
+    { role = "air", want = 1, types = { "ORCA" } },
+    { role = "zep", want = 1, types = { "ZEP" } },
 }
+
+-- No naval production plan in PD: ships are produced by VANILLA during
+-- the release window (see SmartAI.constructionControlActive). PD-side ship
+-- queueing was live-verified dead on this build 2026-12-13: suggestion
+-- slot never consumed by any factory, DemandProduction accepted by the
+-- war factory then discarded at start, and control-built yards have no
+-- ship factory at all. The Naval Director commands whatever vanilla
+-- floats; if the fleet dies out, the window reopens and vanilla refills.
 
 local function pdUnitCount(counts, list)
     local n = 0
@@ -2256,7 +2550,125 @@ local function pdPick(plan, counts, buildable, maxPerType)
     return pick, role
 end
 
+-- === NAVAL PROBE (recon: enumeration + census) ============================
+-- Question: what production bindings does this DLL actually expose, and
+-- do ships appear in any buildable list when a Naval Yard is owned (i.e.
+-- queued like vehicles), or is a separate naval binding needed? Live
+-- finding (2026-12-12): [Production] bindings registered, yet
+-- AI.GetBuildableUnits/BeginUnitProduction absent -> enumerate the real
+-- AI/Production/HouseAI keys once per house (NAVAL_ENUM), then census
+-- buildable lists per owned-yard|tech signature (NAVAL_PROBE). Called
+-- before the production gate returns so absence is logged, not silent.
+local NAVAL_PROBE_TYPES = {
+    SUB = true, HYD = true, DRED = true, AEGIS = true, DLPH = true,
+    BSUB = true, DEST = true, LCRF = true, SAPC = true, SQD = true,
+    VLAD = true, YHVR = true, CRUISE = true, TUG = true, CDEST = true,
+    CARRIER = true,
+}
+local NAVAL_YARD_TYPES = { GAYARD = true, NAYARD = true, YAYARD = true }
+local navalProbeDone = {} -- house -> owned-yard|tech signature already probed
+local navalEnumDone = {} -- house -> true once table keys were enumerated
+local navalProbeErrAt = {} -- house -> frame of last ERR census (retry throttle)
+
+local function navalCanon(t)
+    if type(t) ~= "string" then return "" end
+    return t:match("%-(.+)$") or t
+end
+
+local function navalProbeTick(frame, aiHouses, buildings)
+    if type(aiHouses) ~= "table" or type(buildings) ~= "table" then return end
+    for _, h in ipairs(aiHouses) do
+        local okN, hname = pcall(function() return h:GetName() end)
+        if not okN then hname = "?" end
+
+        -- ENUMERATION (once per house): dump the real binding surface.
+        -- The DLL registers production bindings, but under unknown
+        -- names/tables (AI.GetBuildableUnits was absent live). Listing
+        -- every key ends the guessing; read-only, no calls into them.
+        if not navalEnumDone[h] and type(AI) == "table" then
+            navalEnumDone[h] = true
+            local function enumKeys(t)
+                if type(t) ~= "table" then return "-" end
+                local ks = {}
+                for k in pairs(t) do ks[#ks + 1] = tostring(k) end
+                table.sort(ks)
+                return (#ks > 0) and table.concat(ks, ",") or "(empty)"
+            end
+            dlog("NAVAL_ENUM", frame, string.format(
+                "house=%s ai=[%s] production=[%s] houseai=[%s]",
+                tostring(hname), enumKeys(AI), enumKeys(Production),
+                enumKeys(HouseAI)))
+        end
+
+        local yards, hasTech = {}, false
+        for _, e in ipairs(buildings) do
+            if e.oh == h then
+                local key = navalCanon(e.t)
+                if NAVAL_YARD_TYPES[key] then yards[#yards + 1] = key end
+                if key == "GATECH" or key == "NATECH" or key == "YATECH"
+                    or key == "GAAIRC" or key == "NARADR" or key == "NAPSIS" then
+                    hasTech = true
+                end
+            end
+        end
+        if #yards == 0 then goto next_probe end
+        table.sort(yards)
+        -- Re-probe when radar/tech arrives: heavy ships need them
+        -- (DRED/AEGIS/DLPH/...), a yard-only census under-reports.
+        local sig = table.concat(yards, ",") .. "|tech=" .. (hasTech and "1" or "0")
+        if navalProbeDone[h] == sig then goto next_probe end
+        if navalProbeErrAt[h] and frame - navalProbeErrAt[h] < 1800 then
+            goto next_probe
+        end
+
+        local function census(fn)
+            if type(fn) ~= "function" then return nil, "-" end
+            local okL, list = pcall(fn, h)
+            if not (okL and type(list) == "table") then return nil, "ERR" end
+            local found = {}
+            for _, id in ipairs(list) do
+                if NAVAL_PROBE_TYPES[navalCanon(id)] then
+                    found[#found + 1] = id
+                end
+            end
+            table.sort(found)
+            return #list, (#found > 0 and table.concat(found, ",") or "NONE")
+        end
+        local hasAI = type(AI) == "table"
+        local totU, shipsU = census(hasAI and AI.GetBuildableUnits)
+        local totI, shipsI = census(hasAI and AI.GetBuildableInfantry)
+        local totA, shipsA = census(hasAI and AI.GetBuildableAircraft)
+        local yardB = "-"
+        if hasAI and type(AI.GetBuildableBuildings) == "function" then
+            local okB, bl = pcall(AI.GetBuildableBuildings, h)
+            if okB and type(bl) == "table" then
+                yardB = "no"
+                for _, id in ipairs(bl) do
+                    if NAVAL_YARD_TYPES[navalCanon(id)] then yardB = "yes"; break end
+                end
+            else
+                yardB = "ERR"
+            end
+        end
+        local anyErr = shipsU == "ERR" or shipsI == "ERR" or shipsA == "ERR"
+            or yardB == "ERR"
+        if anyErr then
+            navalProbeErrAt[h] = frame
+        else
+            navalProbeDone[h] = sig
+            navalProbeErrAt[h] = nil
+        end
+        dlog("NAVAL_PROBE", frame, string.format(
+            "house=%s yards=%s tech=%s units=[%s|%s] infantry=[%s|%s] aircraft=[%s|%s] yardBuildable=%s",
+            tostring(hname), sig, tostring(hasTech),
+            tostring(totU or "-"), shipsU, tostring(totI or "-"), shipsI,
+            tostring(totA or "-"), shipsA, yardB))
+        ::next_probe::
+    end
+end
+
 local function productionDirectorTick(frame, aiHouses, units, buildings)
+    navalProbeTick(frame, aiHouses, buildings)
     if not PD_ENABLED then return end
     if type(AI) ~= "table"
         or type(AI.BeginUnitProduction) ~= "function"
@@ -2266,7 +2678,7 @@ local function productionDirectorTick(frame, aiHouses, units, buildings)
     end
 
     for _, h in ipairs(aiHouses) do
-        if surrendered[h] then goto next_house end
+        if surrendered[h] or not paramsFor(h).directors then goto next_house end
 
         local st = pdState[h]
         if not st then
@@ -2276,7 +2688,18 @@ local function productionDirectorTick(frame, aiHouses, units, buildings)
             pdState[h] = st
         end
 
-        pcall(AI.SetConstructionControl, h, true)
+        -- Vanilla yard window is owned by the shared gate in Update
+        -- (SmartAI.constructionControlActive); ProductionDirector only
+        -- reads whether a yard exists for the naval queue.
+        local hasYardP = false
+        for _, e in ipairs(buildings) do
+            if e.oh == h then
+                local key = e.t:match("%-(.+)$") or e.t
+                if key == "GAYARD" or key == "NAYARD" or key == "YAYARD" then
+                    hasYardP = true; break
+                end
+            end
+        end
 
         if frame - st.last >= PD_DECIDE_EVERY then
             local prog
@@ -2397,11 +2820,123 @@ local function productionDirectorTick(frame, aiHouses, units, buildings)
             end
         end
 
+        -- Naval queue (PD): the vanilla-window assumption failed live
+        -- (2026-12-14 match: own yard from f10830, ownShips=0 for the
+        -- remaining 14400f while the enemy reached 30 ships/40000 and
+        -- 6 yards; NAVAL_DENY/OWNDEF/BOMBARD never fired - nothing to
+        -- command). Queue through legacy AI.QueueUnit instead: its C++
+        -- side naval-discriminates factories and DemandProduction goes
+        -- straight into the shipyard factory, bypassing both the dead
+        -- suggestion slot (BeginUnitProduction path) and PD land
+        -- suggestions overwriting ProducingUnitTypeIndex. Ship choice
+        -- comes from the live buildable list (faction-correct: Alliance
+        -- floats CDEST/LCRF/CARRIER here, Soviets SUB/DRED, ...).
+        if hasYardP and type(AI) == "table"
+            and type(AI.QueueUnit) == "function"
+            and frame - (st.lastNaval or 0) >= 900 then
+            st.lastNaval = frame
+            if not st.pendingNaval then st.pendingNaval = {} end
+            local nCounts = {}
+            local eYardsN, eShipsN, eVal = 0, 0, 0
+            for _, e in ipairs(units) do
+                local key = navalCanon(e.t)
+                if NAVAL_PROBE_TYPES[key] then
+                    if e.oh == h then
+                        nCounts[key] = (nCounts[key] or 0) + 1
+                    elseif e.oh and not util.is_neutral_house(e.oh) then
+                        local okA, al = pcall(e.oh.IsAlliedWith, e.oh, h)
+                        if not (okA and al == true) then
+                            eShipsN = eShipsN + 1
+                            eVal = eVal + (e.cost or 0)
+                        end
+                    end
+                end
+            end
+            for _, b in ipairs(buildings) do
+                local bkey = navalCanon(b.t)
+                if b.oh and b.oh ~= h and NAVAL_YARD_TYPES[bkey]
+                    and not util.is_neutral_house(b.oh) then
+                    local okA, al = pcall(b.oh.IsAlliedWith, b.oh, h)
+                    if not (okA and al == true) then eYardsN = eYardsN + 1 end
+                end
+            end
+            for pType, pFrame in pairs(st.pendingNaval) do
+                if frame - pFrame < 3600 then
+                    nCounts[navalCanon(pType)] = (nCounts[navalCanon(pType)] or 0) + 1
+                else
+                    st.pendingNaval[pType] = nil
+                end
+            end
+            local buildShips = {}
+            local okB, listB = pcall(AI.GetBuildableUnits, h)
+            if okB and type(listB) == "table" then
+                for _, id in ipairs(listB) do
+                    if NAVAL_PROBE_TYPES[navalCanon(id)] then
+                        buildShips[navalCanon(id)] = id
+                    end
+                end
+            end
+            local function nCount(list)
+                local n = 0
+                for _, t in ipairs(list) do n = n + (nCounts[t] or 0) end
+                return n
+            end
+            local SUBT = { "SUB", "BSUB", "HYD" }
+            local HVYT = { "DRED", "DEST", "CDEST", "CARRIER", "SQD" }
+            local SCRT = { "AEGIS", "DLPH" }
+            local subWant = (eYardsN > 0 or eShipsN > 0) and 3 or 1
+            local hvyWant = eVal >= 10000 and 4 or (eShipsN > 0 and 2 or 1)
+            local scrWant = nCount(HVYT) >= 2 and 1 or 0
+            local navalPlan = {
+                { role = "sub", want = subWant, types = SUBT },
+                { role = "heavy", want = hvyWant, types = HVYT },
+                { role = "screen", want = scrWant, types = SCRT },
+            }
+            local pickN, roleN = nil, nil
+            for _, it in ipairs(navalPlan) do
+                if nCount(it.types) < it.want then
+                    for _, t in ipairs(it.types) do
+                        if buildShips[t] then
+                            pickN, roleN = buildShips[t], it.role
+                            break
+                        end
+                    end
+                end
+                if pickN then break end
+            end
+            -- CDEST (custom type) rejected by every factory live
+            -- (2026-12-14: 15 attempts, [Production] result=rejected):
+            -- one retail DEST trial distinguishes a broken custom type
+            -- from a broken shipyard-factory path. DEST is Owner/
+            -- RequiredHouses-clean for Alliance and DemandProduction
+            -- validates prerequisites itself, so it need not appear in
+            -- the GetBuildableUnits census to be worth one attempt.
+            if pickN and roleN == "heavy" and not st.navalTriedDEST
+                and (st.navalRejects or 0) >= 3 then
+                pickN = "DEST"
+                st.navalTriedDEST = true
+            end
+            if pickN then
+                local okQ, res = pcall(AI.QueueUnit, h, pickN)
+                local accepted = okQ and res == true
+                if accepted then
+                    st.pendingNaval[navalCanon(pickN)] = frame
+                    st.navalRejects = 0
+                else
+                    st.navalRejects = (st.navalRejects or 0) + 1
+                end
+                dlog("NAVAL_QUEUE", frame, string.format(
+                    "house=%s role=%s type=%s accepted=%s eYards=%d eShips=%d eVal=%d",
+                    tostring(h:GetName()), roleN, pickN, tostring(accepted),
+                    eYardsN, eShipsN, eVal))
+            end
+        end
+
         ::next_house::
     end
 end
 
-return { tick = productionDirectorTick, reset = function() pdState = {} end }
+return { tick = productionDirectorTick, reset = function() pdState = {}; navalProbeDone = {}; navalEnumDone = {}; navalProbeErrAt = {} end }
 end)()
 
 -- === ATTACK DIRECTOR ======================================================
@@ -2467,6 +3002,8 @@ end
 local function atkHardHeld(id)
     if heroState[id] then return true end
     if minerState[id] then return true end
+    if SmartAI._earlyWarnHeld and SmartAI._earlyWarnHeld[id] then return true end
+    if SmartAI._swSquadHeld and SmartAI._swSquadHeld[id] then return true end
     local gs = guardState[id]
     if gs and gs.threatened then return true end
     for _, gst in pairs(garrisonState) do
@@ -2505,7 +3042,16 @@ local function atkHold(op)
     for _, id in ipairs(op.members) do
         attackHeld[id] = true
         guardState[id] = nil
-        defenseState[id] = nil
+        if defenseState[id] then
+            -- Release the native target lease before dropping the record
+            -- (otherwise the SetTarget hook keeps vetoing for a unit no
+            -- SmartAI layer owns any more).
+            if TargetLease then
+                local ue = SmartAI._unitById and SmartAI._unitById[id]
+                if ue and ue.u then TargetLease.Release(ue.u) end
+            end
+            defenseState[id] = nil
+        end
     end
 end
 
@@ -2537,9 +3083,9 @@ local function atkFreeCell(buildings, x, y)
     return x, y
 end
 
-local function attackDirectorTick(frame, aiHouses, units, buildings)
+local function attackDirectorTick(frame, aiHouses, units, buildings, pendingBreach)
     for _, h in ipairs(aiHouses) do
-        if not surrendered[h] then
+        if not surrendered[h] and paramsFor(h).directors then
             local st = atkState[h]
             if not st then
                 st = { lastEval = frame - ATK_EVERY, lastTick = frame - ATK_TICK, op = nil }
@@ -2564,7 +3110,23 @@ local function attackDirectorTick(frame, aiHouses, units, buildings)
                 end
                 op.members = aliveMembers
 
-                if op.phase == "gather" then
+                -- Handoff: an active approach threat or a base breach
+                -- cancels a gather march so the drafted units defend
+                -- instead of walking away to the staging cell.
+                local ewActive = SmartAI.EarlyWarning
+                    and SmartAI.EarlyWarning.isActive(h)
+                local breachNow = pendingBreach and pendingBreach[h]
+                if op.phase == "gather" and (ewActive or breachNow) then
+                    atkRelease(op)
+                    for _, id in ipairs(op.members) do moveTrack[id] = nil end
+                    dlog("ATK_CANCEL", frame, string.format(
+                        "house=%s members=%d reason=%s",
+                        tostring(h:GetName()), #op.members,
+                        ewActive and "EARLY_WARN" or "BREACH"))
+                    st.op = nil
+                end
+
+                if st.op and op.phase == "gather" then
                     local gathered = 0
                     for _, id in ipairs(op.members) do
                         local e = byId[id]
@@ -2679,7 +3241,7 @@ local function attackDirectorTick(frame, aiHouses, units, buildings)
                             and moveTrack[e.id].site == "SW_SQUAD"
                         if e.oh == h and e.hasPos
                             and (e.k == "unit" or e.k == "infantry")
-                            and not HARVESTER_TYPES[e.t] and not MCV_TYPES[e.t]
+                            and not HARVESTER_TYPES[e.t] and not SmartAI._NAVAL_TYPES[e.t] and not MCV_TYPES[e.t]
                             and not atkHardHeld(e.id) and not swMarch
                             and not ownCell[e.x .. "," .. e.y]
                             and (e.idle or e.attacking == false) then
@@ -2708,8 +3270,10 @@ local function attackDirectorTick(frame, aiHouses, units, buildings)
                         tostring(h:GetName()), defValue, armorV, infV, airV,
                         #pool, poolValue, ratio, quiet, tostring(desperate)))
 
-                    if desperate or (poolValue >= ATK_MIN_VALUE
-                        and poolValue >= defValue * ratio) then
+                    local ewBlock = SmartAI.EarlyWarning
+                        and SmartAI.EarlyWarning.isActive(h)
+                    if not ewBlock and (desperate or (poolValue >= ATK_MIN_VALUE
+                        and poolValue >= defValue * ratio)) then
                         local dominant = "armor"
                         if infV > armorV and infV >= airV then dominant = "infantry"
                         elseif airV > armorV and airV > infV then dominant = "air" end
@@ -2779,6 +3343,658 @@ return { tick = attackDirectorTick, reset = function()
 end }
 end)()
 
+-- === NAVAL DIRECTOR ======================================================
+-- Goal (docs/NAVAL-DIRECTOR-GOAL.md, criterion 0.3.0): dominate the water.
+-- Binary end state per enemy house: no live Naval Yard, no military
+-- ships, rebuild punished instantly by a camped submarine blockade.
+-- This layer only commands EXISTING ships (production stays with
+-- BuildDirector yard row + PD naval roles); land layers never draft
+-- ships (NAVAL_TYPES exclusion at every land pool). Phases:
+--   SCAN       enemy yards/ships per house + yard-position memory.
+--   DENY       subs camp every known yard point: blockers first, then
+--              the yard; dead yard -> subs hold the remembered point.
+--   OWNDEF     enemy ships near own yard -> heavies/screen engage.
+--   BOMBARD    only with sea control (no enemy ships, or own naval
+--              value >= 1.5x theirs): heavies shell yard -> CY -> WF
+--              -> nearest coastal building; screen follows.
+SmartAI.NavalDirector = (function()
+local ndState = {} -- house -> { lastTick, lastLog, lastDenyLog, mem, bombKey }
+local ND_TICK = 300            -- decision cadence (frames)
+local ND_LOG_EVERY = 1800      -- scan summary cadence
+local ND_DENY_LOG_EVERY = 900  -- blockade order log cadence
+local ND_MEM_FRESH = 36000     -- remembered yard point trust window
+local ND_BLOCKER_R2 = 15 * 15  -- enemy ship this close to a yard point blocks it
+local ND_OWNDEF_R2 = 25 * 25   -- enemy ship this close to own yard is a threat
+local ND_YARDS = { GAYARD = true, NAYARD = true, YAYARD = true }
+local ND_SUBS = { SUB = true, BSUB = true, HYD = true }
+-- ND_HEAVY aligned with ProductionDirector HVYT (rulesmd.ini: DRED,
+-- DEST, CARRIER, LCRF, CDEST, SQD are combat/heavy naval types).
+local ND_HEAVY = { DRED = true, DEST = true, CARRIER = true, LCRF = true,
+    CDEST = true, SQD = true }
+local ND_SCREEN = { AEGIS = true, DLPH = true }
+local ND_MIL = {
+    SUB = true, BSUB = true, HYD = true, SAPC = true, SQD = true,
+    DRED = true, AEGIS = true, DLPH = true, DEST = true, LCRF = true,
+    CARRIER = true, YHVR = true, CDEST = true,
+}
+SmartAI._ND_HEAVY = ND_HEAVY
+SmartAI._ND_MIL = ND_MIL
+local ND_CY = { NACNST = true, GACNST = true, YACNST = true }
+local ND_WF = { NAWEAP = true, GAWEAP = true, YAWEAP = true, YWEAP = true }
+
+local function ndCanon(t)
+    if type(t) ~= "string" then return "" end
+    return t:match("%-(.+)$") or t
+end
+
+local function ndIsEnemy(h, e)
+    if not e.oh or e.oh == h or not e.hasPos then return false end
+    local key = ndCanon(e.t)
+    if key:sub(1, 2) == "CA" then return false end
+    if util.is_neutral_house(e.oh) then return false end
+    local okA, al = pcall(e.oh.IsAlliedWith, e.oh, h)
+    return not (okA and al == true)
+end
+
+local function navalDirectorTick(frame, aiHouses, units, buildings)
+    for _, h in ipairs(aiHouses) do
+        if not surrendered[h] and paramsFor(h).directors then
+            local st = ndState[h]
+            if not st then
+                st = { lastTick = frame - ND_TICK, lastLog = frame - ND_LOG_EVERY,
+                    lastDenyLog = frame - ND_DENY_LOG_EVERY, mem = {}, bombKey = nil }
+                ndState[h] = st
+            end
+            if frame - st.lastTick < ND_TICK then goto next_nd end
+            st.lastTick = frame
+
+            -- Own yard + own fleet by class.
+            local ownYard = nil
+            for _, b in ipairs(buildings) do
+                if b.oh == h and ND_YARDS[ndCanon(b.t)] then ownYard = b; break end
+            end
+            local ownSubs, ownHeavy, ownScreen, ownShips = {}, {}, {}, {}
+            for _, e in ipairs(units) do
+                if e.oh == h and ND_MIL[ndCanon(e.t)] then
+                    ownShips[#ownShips + 1] = e
+                    local k = ndCanon(e.t)
+                    if ND_SUBS[k] then ownSubs[#ownSubs + 1] = e
+                    elseif ND_HEAVY[k] then ownHeavy[#ownHeavy + 1] = e
+                    elseif ND_SCREEN[k] then ownScreen[#ownScreen + 1] = e end
+                end
+            end
+
+            -- Enemy scan: live yards (+ memory refresh), military ships.
+            local eYards, eShips, eShipVal = {}, {}, 0
+            for _, b in ipairs(buildings) do
+                if ndIsEnemy(h, b) and ND_YARDS[ndCanon(b.t)] then
+                    eYards[#eYards + 1] = b
+                    st.mem[b.oh] = { x = b.x, y = b.y, frame = frame }
+                end
+            end
+            for _, e in ipairs(units) do
+                if ndIsEnemy(h, e) and ND_MIL[ndCanon(e.t)] then
+                    eShips[#eShips + 1] = e
+                    eShipVal = eShipVal + (e.cost or 0)
+                end
+            end
+            -- Prune stale yard memory.
+            local stale = {}
+            for eh, m in pairs(st.mem) do
+                if frame - (m.frame or 0) > ND_MEM_FRESH then stale[#stale + 1] = eh end
+            end
+            for _, eh in ipairs(stale) do st.mem[eh] = nil end
+
+            local ownVal = 0
+            for _, e in ipairs(ownShips) do ownVal = ownVal + (e.cost or 0) end
+
+            if frame - st.lastLog >= ND_LOG_EVERY then
+                st.lastLog = frame
+                local memN = 0
+                for _ in pairs(st.mem) do memN = memN + 1 end
+                dlog("NAVAL_SCAN", frame, string.format(
+                    "house=%s ownYard=%s ownShips=%d subs=%d heavy=%d screen=%d ownVal=%d enemyYards=%d enemyShips=%d enemyVal=%d mem=%d",
+                    tostring(h:GetName()), ownYard and (ownYard.x .. "," .. ownYard.y) or "-",
+                    #ownShips, #ownSubs, #ownHeavy, #ownScreen, ownVal,
+                    #eYards, #eShips, eShipVal, memN))
+            end
+
+            -- Blockade points: live yards first, remembered points after.
+            local points = {}
+            local aliveHouse = {}
+            for _, b in ipairs(eYards) do
+                points[#points + 1] = { x = b.x, y = b.y, house = b.oh, yard = b }
+                aliveHouse[b.oh] = b
+            end
+            for eh, m in pairs(st.mem) do
+                if not aliveHouse[eh] then
+                    points[#points + 1] = { x = m.x, y = m.y, house = eh, yard = nil }
+                end
+            end
+
+            -- DENY: every own sub camps its nearest yard point. Blockers
+            -- (enemy ships near the point) die first, then the yard;
+            -- dead yard -> hold the remembered point so a rebuild dies
+            -- in the same minute it is placed.
+            local denySent = 0
+            if #ownSubs > 0 and #points > 0 then
+                for _, sub in ipairs(ownSubs) do
+                    local pt, ptD2 = nil, nil
+                    for _, p in ipairs(points) do
+                        local d = dist2(sub.x, sub.y, p.x, p.y)
+                        if not ptD2 or d < ptD2 then pt, ptD2 = p, d end
+                    end
+                    local blocker, blockerD2 = nil, nil
+                    for _, es in ipairs(eShips) do
+                        local d = dist2(es.x, es.y, pt.x, pt.y)
+                        if d <= ND_BLOCKER_R2 and (not blockerD2 or d < blockerD2) then
+                            blocker, blockerD2 = es, d
+                        end
+                    end
+                    if blocker then
+                        if orderAttack(sub, blocker.u) then denySent = denySent + 1 end
+                    elseif pt.yard then
+                        if orderAttack(sub, pt.yard.u) then denySent = denySent + 1 end
+                    elseif ptD2 > 4 then
+                        if orderMoveTracked(sub, pt.x, pt.y, "NAVAL_DENY", frame) then
+                            denySent = denySent + 1
+                        end
+                    end
+                end
+                if denySent > 0 and frame - st.lastDenyLog >= ND_DENY_LOG_EVERY then
+                    st.lastDenyLog = frame
+                    dlog("NAVAL_DENY", frame, string.format(
+                        "house=%s subs=%d points=%d sent=%d", tostring(h:GetName()),
+                        #ownSubs, #points, denySent))
+                end
+            end
+
+            -- OWNDEF + BOMBARD share the heavy/screen ships.
+            local defenders = {}
+            for _, e in ipairs(ownHeavy) do defenders[#defenders + 1] = e end
+            for _, e in ipairs(ownScreen) do defenders[#defenders + 1] = e end
+            if #defenders == 0 and #points == 0 then
+                for _, e in ipairs(ownSubs) do defenders[#defenders + 1] = e end
+            end
+
+            local threat, threatD2 = nil, nil
+            if ownYard then
+                for _, es in ipairs(eShips) do
+                    local d = dist2(es.x, es.y, ownYard.x, ownYard.y)
+                    if d <= ND_OWNDEF_R2 and (not threatD2 or d < threatD2) then
+                        threat, threatD2 = es, d
+                    end
+                end
+            end
+
+            if threat and #defenders > 0 then
+                local sent = 0
+                for _, e in ipairs(defenders) do
+                    if orderAttack(e, threat.u) then sent = sent + 1 end
+                end
+                st.bombKey = nil
+                if sent > 0 and frame - (st.lastOwnLog or 0) >= ND_DENY_LOG_EVERY then
+                    st.lastOwnLog = frame
+                    dlog("NAVAL_OWNDEF", frame, string.format(
+                        "house=%s threat=%s sent=%d/%d", tostring(h:GetName()),
+                        tostring(threat.t), sent, #defenders))
+                end
+            elseif #ownHeavy > 0 and (#eShips == 0 or ownVal >= eShipVal * 1.5) then
+                -- BOMBARD (sea control held): heavies shell the coast in
+                -- goal order yard -> CY -> WF -> nearest building.
+                local cx, cy = 0, 0
+                for _, e in ipairs(ownHeavy) do cx, cy = cx + e.x, cy + e.y end
+                cx, cy = cx / #ownHeavy, cy / #ownHeavy
+                local tiers = { ND_YARDS, ND_CY, ND_WF }
+                local tgt = nil
+                for ti = 1, 3 do
+                    local bestD2 = nil
+                    for _, b in ipairs(buildings) do
+                        if ndIsEnemy(h, b) and tiers[ti][ndCanon(b.t)] then
+                            local d = dist2(cx, cy, b.x, b.y)
+                            if not bestD2 or d < bestD2 then tgt, bestD2 = b, d end
+                        end
+                    end
+                    if tgt then break end
+                end
+                if not tgt then
+                    local bestD2 = nil
+                    for _, b in ipairs(buildings) do
+                        if ndIsEnemy(h, b) then
+                            local d = dist2(cx, cy, b.x, b.y)
+                            if not bestD2 or d < bestD2 then tgt, bestD2 = b, d end
+                        end
+                    end
+                end
+                if tgt then
+                    local sent = 0
+                    for _, e in ipairs(ownHeavy) do
+                        if orderAttack(e, tgt.u) then sent = sent + 1 end
+                    end
+                    for _, e in ipairs(ownScreen) do
+                        if dist2(e.x, e.y, tgt.x, tgt.y) > 36 then
+                            orderMoveTracked(e, tgt.x, tgt.y, "NAVAL_SCREEN", frame)
+                        end
+                    end
+                    local key = tostring(tgt.t) .. "@" .. tostring(tgt.x) .. "," .. tostring(tgt.y)
+                    if key ~= st.bombKey then
+                        st.bombKey = key
+                        dlog("NAVAL_BOMBARD", frame, string.format(
+                            "house=%s target=%s at=%d,%d sent=%d ownVal=%d enemyVal=%d",
+                            tostring(h:GetName()), tostring(tgt.t), tgt.x, tgt.y,
+                            sent, ownVal, eShipVal))
+                    end
+                end
+            else
+                st.bombKey = nil
+            end
+            ::next_nd::
+        end
+    end
+end
+
+return { tick = navalDirectorTick, reset = function() ndState = {} end }
+end)()
+
+-- === EARLY WARNING (proactive approach detection) =========================
+-- 3-tier defense pipeline: EarlyWarning (outer ring) -> PointDefense
+-- (intruderR) -> Rally (10 cells). Detects hostile ground/air mobiles
+-- approaching any own building, tracks closing distance / persistence,
+-- and drafts a small intercept screen 6-8 cells in front of the
+-- threatened flank. Deterministic (distance/id tiebreaks, no RNG/clock).
+SmartAI.EarlyWarning = (function()
+local seen = {}      -- aiHouse -> { [enemyId] = { d2, n, lastFrame } }
+local alert = {}     -- aiHouse -> { active, sev, quiet, cx, cy, bx, by, ix, iy, inner, held }
+local hudLast = {}
+
+local function reset()
+    seen = {}
+    alert = {}
+    hudLast = {}
+    SmartAI._earlyWarnHeld = {}
+end
+
+local function isActive(h)
+    local a = alert[h]
+    return a ~= nil and a.active == true
+end
+
+local function isInner(h)
+    local a = alert[h]
+    if not a or a.active ~= true then return false end
+    return a.inner == true or (a.sev or 0) >= SEV_HIGH_FROM
+end
+
+local function ewFreeCell(buildings, x, y)
+    for r = 0, 6 do
+        for dy = -r, r do
+            for dx = -r, r do
+                if math.max(math.abs(dx), math.abs(dy)) == r then
+                    local cx, cy = x + dx, y + dy
+                    local blocked = false
+                    for _, b in ipairs(buildings) do
+                        if b.hasPos and math.abs(b.x - cx) <= 1
+                            and math.abs(b.y - cy) <= 1 then
+                            blocked = true
+                            break
+                        end
+                    end
+                    if not blocked then return cx, cy end
+                end
+            end
+        end
+    end
+    return x, y
+end
+
+local function approachSev(e)
+    local base = intruderSev(e)
+    if SUICIDE_TYPES[e.t] then base = math.max(base, SEV_SUICIDE) end
+    if ARTILLERY_TYPES[e.t] or AIR_RAIDERS[e.t] or e.k == "aircraft" then
+        base = math.max(base, 2.5)
+    end
+    return base
+end
+
+local function clearHeld(a)
+    if a and a.held then
+        for id in pairs(a.held) do SmartAI._earlyWarnHeld[id] = nil end
+    end
+end
+
+local function tick(frame, aiHouses, units, buildings, allied, tryClaim)
+    if not SmartAI._earlyWarnHeld then SmartAI._earlyWarnHeld = {} end
+    local heldGlobal = SmartAI._earlyWarnHeld
+    local aliveById = {}
+    for _, u in ipairs(units) do aliveById[u.id] = u end
+    for id in pairs(heldGlobal) do
+        local ue = aliveById[id]
+        if not ue or ue.attacking == true then heldGlobal[id] = nil end
+    end
+
+    for _, aiHouse in ipairs(aiHouses) do
+        local P = paramsFor(aiHouse)
+        local prevAlert = alert[aiHouse]
+        local aiName = aiHouse:GetName()
+        if surrendered[aiHouse] or not P.earlyWarn or not P.approachR then
+            if prevAlert and prevAlert.active then
+                clearHeld(prevAlert)
+                dlogChange("EARLY_WARN_CLEAR", frame, aiName, string.format(
+                    "house=%s reason=disabled", tostring(aiName)), nil, true)
+            end
+            alert[aiHouse] = nil
+            seen[aiHouse] = nil
+        else
+            -- Core base buildings only: captured CA* derricks must not
+            -- freeze macro / drain the army across the map. Fall back to
+            -- CA* only when no core buildings remain.
+            local hasCore = false
+            for _, b in ipairs(buildings) do
+                if b.oh == aiHouse and b.hasPos
+                    and SmartAI.isCoreBaseBuilding(b, true) then
+                    hasCore = true; break
+                end
+            end
+            local home = {}
+            for _, b in ipairs(buildings) do
+                if b.oh == aiHouse and b.hasPos
+                    and SmartAI.isCoreBaseBuilding(b, hasCore) then
+                    home[#home + 1] = b
+                end
+            end
+            if #home == 0 then
+                if prevAlert and prevAlert.active then
+                    clearHeld(prevAlert)
+                    dlogChange("EARLY_WARN_CLEAR", frame, aiName, string.format(
+                        "house=%s reason=no_home", tostring(aiName)), nil, true)
+                end
+                alert[aiHouse] = nil
+                seen[aiHouse] = nil
+            else
+                local r2 = P.approachR * P.approachR
+                local innerR2 = (P.approachR * 0.72) ^ 2
+                local prevSeen = seen[aiHouse] or {}
+                local curSeen = {}
+                local threats = {}
+                local sev = 0
+                local airThreats = 0
+                local cx, cy, cn = 0, 0, 0
+                for _, u in ipairs(units) do
+                    if u.oh and u.oh ~= aiHouse and not allied(aiHouse, u.oh)
+                        and not util.is_neutral_house(u.oh)
+                        and not util.CIVIL_TYPES[u.t]
+                        and not HARVESTER_TYPES[u.t] and not MCV_TYPES[u.t]
+                        and not typeIn(SmartAI._NAVAL_TYPES, u.t)
+                        and (u.k == "unit" or u.k == "infantry"
+                            or u.k == "aircraft")
+                        and u.hasPos then
+                        local nd2, nb = nil, nil
+                        for _, b in ipairs(home) do
+                            local d = dist2(u.x, u.y, b.x, b.y)
+                            if not nd2 or d < nd2
+                                or (d == nd2 and b.id < nb.id) then
+                                nd2, nb = d, b
+                            end
+                        end
+                        if nd2 and nd2 <= r2 then
+                            local prev = prevSeen[u.id]
+                            local n = (prev and prev.n or 0) + 1
+                            local prevD2 = prev and prev.d2
+                            local closing = prevD2 ~= nil and nd2 < prevD2 - 1.0
+                            local insideInner = nd2 <= innerR2
+                            local persisted = n >= (P.approachConfirmN or 1)
+                            local active = insideInner or closing or persisted
+                            curSeen[u.id] = { d2 = nd2, n = n, lastFrame = frame }
+                            if active then
+                                sev = sev + approachSev(u)
+                                threats[#threats + 1] = { e = u, d2 = nd2,
+                                    inner = insideInner }
+                                cx, cy, cn = cx + u.x, cy + u.y, cn + 1
+                                if isAirThreat(u) then airThreats = airThreats + 1 end
+                            end
+                        end
+                    end
+                end
+                seen[aiHouse] = curSeen
+
+                local minSev = P.approachMinSev or 2.0
+                local activeNow = sev >= minSev
+                local wasActive = prevAlert and prevAlert.active == true
+                local quiet = prevAlert and prevAlert.quiet or 0
+                local inner = false
+                for _, t in ipairs(threats) do
+                    if t.inner then inner = true; break end
+                end
+                if activeNow then
+                    quiet = 0
+                elseif wasActive then
+                    quiet = quiet + 1
+                    if quiet < (P.approachClearN or 4) then
+                        activeNow = true -- hysteresis: keep alert during quiet scans
+                    end
+                end
+
+                if activeNow and #threats == 0 and prevAlert then
+                    -- Hysteresis tail: keep the last alert/held screen without
+                    -- issuing new orders while the ring is quiet.
+                    prevAlert.active = true
+                    prevAlert.sev = 0
+                    prevAlert.quiet = quiet
+                    lastThreatFrame[aiHouse] = frame
+                    alert[aiHouse] = prevAlert
+                elseif activeNow then
+                    if not wasActive then
+                        dlogChange("EARLY_WARN", frame, aiName, string.format(
+                            "house=%s severity=%.1f threats=%d R=%d inner=%s",
+                            tostring(aiName), sev, #threats, P.approachR,
+                            tostring(inner)), nil, true)
+                    end
+                    if cn > 0 then
+                        cx, cy = cx / cn, cy / cn
+                    else
+                        cx, cy = home[1].x, home[1].y
+                    end
+                    local flank, bestD2 = nil, nil
+                    for _, b in ipairs(home) do
+                        local d = dist2(b.x, b.y, cx, cy)
+                        if not bestD2 or d < bestD2
+                            or (d == bestD2 and b.id < flank.id) then
+                            flank, bestD2 = b, d
+                        end
+                    end
+                    local dx, dy = cx - flank.x, cy - flank.y
+                    local L = math.sqrt(dx * dx + dy * dy)
+                    if L < 0.001 then dx, dy, L = 1, 0, 1 end
+                    local ix = math.floor(flank.x + dx / L * 7 + 0.5)
+                    local iy = math.floor(flank.y + dy / L * 7 + 0.5)
+                    ix, iy = ewFreeCell(buildings, ix, iy)
+                    lastThreatFrame[aiHouse] = frame
+
+                    local baseN = P.approachDefendersN or 3
+                    local nDef = baseN + math.floor(math.max(0, sev - minSev) / 2.0)
+                    if nDef < baseN then nDef = baseN end
+                    if nDef > (P.approachMaxDefenders or 6) then
+                        nDef = P.approachMaxDefenders or 6
+                    end
+                    local airJob = airThreats > 0
+
+                    local heldIds = prevAlert and prevAlert.held or {}
+                    local liveHeld = {}
+                    local heldCount = 0
+                    for id, hrec in pairs(heldIds) do
+                        local ue = aliveById[id]
+                        if ue and ue.oh == aiHouse and ue.attacking ~= true then
+                            liveHeld[id] = hrec
+                            heldCount = heldCount + 1
+                        else
+                            heldGlobal[id] = nil
+                        end
+                    end
+                    if heldCount > nDef then
+                        local ids = {}
+                        for id in pairs(liveHeld) do ids[#ids + 1] = id end
+                        table.sort(ids)
+                        for i = nDef + 1, #ids do
+                            local id = ids[i]
+                            liveHeld[id] = nil
+                            heldGlobal[id] = nil
+                            heldCount = heldCount - 1
+                        end
+                    end
+
+                    -- Vehicle availability for infantry-fallback decision.
+                    local vehicleCount = 0
+                    for _, u in ipairs(units) do
+                        if u.oh == aiHouse and u.hasPos
+                            and not HARVESTER_TYPES[u.t] and not MCV_TYPES[u.t]
+                            and not ARTILLERY_TYPES[u.t] and not HERO_TYPES[u.t]
+                            and not typeIn(SmartAI._NAVAL_TYPES, u.t)
+                            and not AIR_RAIDERS[u.t]
+                            and u.k == "unit"
+                            and not liveHeld[u.id]
+                            and (u.idle or (not u.idle and u.attacking == false)) then
+                            vehicleCount = vehicleCount + 1
+                        end
+                    end
+                    -- Infantry fallback only when short on vehicles and the
+                    -- threat is inside the core base perimeter.
+                    local allowInfantryFallback = (vehicleCount < baseN) and inner
+                    local function ewInfantryExcluded(t)
+                        return t == "SENGINEER" or t == "ENGINEER"
+                            or t == "YENGINEER" or t == "ADOG"
+                            or t == "DOG" or t == "YDOG"
+                            or HERO_TYPES[t] == true
+                            or (RADEVAC_EXEMPT and RADEVAC_EXEMPT[t] == true)
+                    end
+
+                    local ordered = 0
+                    if heldCount < nDef then
+                        local cands = {}
+                        for _, u in ipairs(units) do
+                            if u.oh == aiHouse and u.hasPos
+                                and not HARVESTER_TYPES[u.t] and not MCV_TYPES[u.t]
+                                and not ARTILLERY_TYPES[u.t] and not HERO_TYPES[u.t]
+                                and not typeIn(SmartAI._NAVAL_TYPES, u.t)
+                                and not AIR_RAIDERS[u.t]
+                                and not liveHeld[u.id]
+                                and (u.idle or (not u.idle and u.attacking == false))
+                                and not isOfficerAssigned(u.id) then
+                                local kindOk = (u.k == "unit")
+                                    or (airJob and u.k == "infantry"
+                                        and AA_TYPES[u.t])
+                                    or (allowInfantryFallback
+                                        and u.k == "infantry"
+                                        and not ewInfantryExcluded(u.t))
+                                if kindOk then
+                                    local d = dist2(u.x, u.y, ix, iy)
+                                    cands[#cands + 1] = { u = u, d = d }
+                                end
+                            end
+                        end
+                        -- Anti-trickle: high severity with too few defenders
+                        -- only sends units already near the threatened core
+                        -- building; otherwise hold and group up.
+                        if sev >= 6.0 and #cands < baseN then
+                            local near = {}
+                            for _, c in ipairs(cands) do
+                                if dist2(c.u.x, c.u.y, flank.x, flank.y)
+                                    <= 25 * 25 then
+                                    near[#near + 1] = c
+                                end
+                            end
+                            if #near > 0 then cands = near else cands = {} end
+                        end
+                        table.sort(cands, function(a, b)
+                            if airJob then
+                                local aa = AA_TYPES[a.u.t] == true
+                                local ab = AA_TYPES[b.u.t] == true
+                                if aa ~= ab then return aa end
+                            end
+                            local ia = a.u.idle == true
+                            local ib = b.u.idle == true
+                            if ia ~= ib then return ia end
+                            if a.d ~= b.d then return a.d < b.d end
+                            return a.u.id < b.u.id
+                        end)
+                        local need = nDef - heldCount
+                        for _, c in ipairs(cands) do
+                            if need <= 0 then break end
+                            local u = c.u
+                            local prevHeld = heldIds[u.id]
+                            local cooldownOk = not (prevHeld
+                                and frame - (prevHeld.orderedFrame or 0)
+                                    < (P.redirectEvery or 0))
+                            if cooldownOk and tryClaim(u.id, "EARLY_WARN")
+                                and orderMove(u, ix, iy) then
+                                liveHeld[u.id] = { orderedFrame = frame,
+                                    x = ix, y = iy, house = aiHouse }
+                                heldGlobal[u.id] = liveHeld[u.id]
+                                ordered = ordered + 1
+                                need = need - 1
+                            end
+                        end
+                    end
+
+                    -- Refresh held units that drifted off the intercept point
+                    -- (arrival tolerance 4 cells = dist2 <= 16).
+                    for id, hrec in pairs(liveHeld) do
+                        local ue = aliveById[id]
+                        if ue and ue.oh == aiHouse and ue.attacking ~= true then
+                            if dist2(ue.x, ue.y, ix, iy) > 16
+                                and frame - (hrec.orderedFrame or 0)
+                                    >= (P.redirectEvery or 0) then
+                                if tryClaim(id, "EARLY_WARN")
+                                    and orderMove(ue, ix, iy) then
+                                    hrec.orderedFrame = frame
+                                    hrec.x, hrec.y = ix, iy
+                                    heldGlobal[id] = hrec
+                                    ordered = ordered + 1
+                                end
+                            end
+                        end
+                    end
+
+                    local defCount = 0
+                    for _ in pairs(liveHeld) do defCount = defCount + 1 end
+                    if ordered > 0 then
+                        dlogChange("EARLY_WARN_INTERCEPT", frame, aiName,
+                            string.format(
+                                "house=%s severity=%.1f threats=%d defenders=%d/%d at=%d,%d flank=%s#%s ordered=%d",
+                                tostring(aiName), sev, #threats, defCount, nDef,
+                                ix, iy, tostring(flank.t), tostring(flank.id),
+                                ordered), nil, true)
+                        if frame - (hudLast[aiHouse] or -900) >= 900 then
+                            hudLast[aiHouse] = frame
+                            local msg = string.format(
+                                "[AI Commander - %s] Enemy approach detected (%d contacts, %.1f power): intercepting!",
+                                tostring(aiName), #threats, sev)
+                            Engine.PrintMessage(msg)
+                            print("[LuaAPI] " .. msg)
+                        end
+                    end
+                    alert[aiHouse] = { active = true, sev = sev, quiet = quiet,
+                        cx = cx, cy = cy, bx = flank.x, by = flank.y,
+                        bId = flank.id, ix = ix, iy = iy, inner = inner,
+                        held = liveHeld, air = airJob }
+                else
+                    if wasActive then
+                        clearHeld(prevAlert)
+                        dlogChange("EARLY_WARN_CLEAR", frame, aiName,
+                            string.format("house=%s quiet=%d",
+                                tostring(aiName), quiet), nil, true)
+                    end
+                    alert[aiHouse] = { active = false, sev = sev,
+                        quiet = quiet, held = {} }
+                end
+            end
+        end
+    end
+end
+
+return { tick = tick, isActive = isActive, isInner = isInner,
+    reset = reset, inspect = function() return alert, seen, hudLast end }
+end)()
+
 function SmartAI.Update(frame)
     local P = params()
     -- Match restart: frame counter went backwards (same pattern as
@@ -2790,6 +4006,7 @@ function SmartAI.Update(frame)
         if SmartAI.BuildDirector then SmartAI.BuildDirector.reset() end
         if SmartAI.ProductionDirector then SmartAI.ProductionDirector.reset() end
         if SmartAI.AttackDirector then SmartAI.AttackDirector.reset() end
+        if SmartAI.NavalDirector then SmartAI.NavalDirector.reset() end
     end
     guardLastFrame = frame
 
@@ -2821,16 +4038,25 @@ function SmartAI.Update(frame)
     table.sort(units, function(a, b) return a.id < b.id end)
     table.sort(buildings, function(a, b) return a.id < b.id end)
 
-    -- Per-scan allied cache (was: IsAlliedWith per pair, repeatedly).
+    -- Per-tick id maps: O(1) findSnap lookups for this snapshot.
+    SmartAI._unitById = {}
+    for _, e in ipairs(units) do SmartAI._unitById[e.id] = e end
+    SmartAI._bldById = {}
+    for _, e in ipairs(buildings) do SmartAI._bldById[e.id] = e end
+    SmartAI._unitsRef = units
+    SmartAI._bldRef = buildings
+
+    -- Per-scan allied cache (nested table, no string keys).
     local alliedCache = {}
     local function allied(ha, hb)
         if ha == hb then return true end
-        local ka = tostring(ha) .. "|" .. tostring(hb)
-        local v = alliedCache[ka]
+        local row = alliedCache[ha]
+        if not row then row = {}; alliedCache[ha] = row end
+        local v = row[hb]
         if v == nil then
             local ok, res = pcall(ha.IsAlliedWith, ha, hb)
             v = (ok and res == true)
-            alliedCache[ka] = v
+            row[hb] = v
         end
         return v
     end
@@ -2863,9 +4089,106 @@ function SmartAI.Update(frame)
         aiHousesCache = fresh
     end
 
+    -- Cached escort/raid membership for isOfficerAssigned (rebuilt per tick).
+    SmartAI.rebuildAssignedSet()
+
+    -- M2-C2 ARBITER (tick-claim registry): ONE authority deciding which
+    -- site owns a unit THIS tick. Priority = file order below (codified
+    -- status quo, not a rebalance — severity retuning is C4):
+    --   GUARD > DEFENSE(+MARCH) > ESCORT > GARRISON > RALLY > RADEVAC
+    --     > MINER > RECALL > RAID.
+    -- EARLY_WARN sits right under GUARD/DEFENSE: a unit held by EarlyWarning
+    -- can be upgraded to POINT_DEFENSE (Attack) when an intruder crosses
+    -- into intruderR (never let EarlyWarning block POINT_DEFENSE).
+    local claimTick = {}
+    local arbSkips = {}
+    local function tryClaim(id, site)
+        if claimTick[id] then
+            -- EARLY_WARN sits right under GUARD/DEFENSE(+MARCH): those
+            -- tiers always win, POINT_DEFENSE handoff included.
+            if claimTick[id] == "EARLY_WARN"
+                and (site == "GUARD" or site == "DEFENSE" or site == "MARCH") then
+                claimTick[id] = site
+                return true
+            end
+            arbSkips[site] = (arbSkips[site] or 0) + 1
+            return false
+        end
+        claimTick[id] = site
+        return true
+    end
+
+    -- COMMANDER recon (base): breach detection feeds the shared blackboard.
+    -- pendingBreach is same-scan only (building userdata never persists).
+    -- Computed before the Directors so AttackDirector can cancel a gather
+    -- march on a breach and EarlyWarning can pause raids.
+    local pendingBreach, rallyDiag = {}, {}
+    for _, aiHouse in ipairs(aiHouses) do
+        local dg = {
+            own = 0, threatened = 0, bestD2 = 0, bId = 0, bType = "",
+            poolOwn = 0, poolIdle = 0, poolFar = 0, poolFree = 0,
+            poolFresh = 0, claims = 0, orders = 0,
+            sameSpot = false, capElapsed = false, since = 0,
+        }
+        rallyDiag[aiHouse] = dg
+        -- Core buildings preferred; CA* derricks only count when no core.
+        local hasCorePB = false
+        for _, bld in ipairs(buildings) do
+            if bld.oh == aiHouse and bld.hasPos
+                and SmartAI.isCoreBaseBuilding(bld, true) then
+                hasCorePB = true; break
+            end
+        end
+        local bestB
+        for _, bld in ipairs(buildings) do
+            if bld.oh == aiHouse and bld.hasPos
+                and SmartAI.isCoreBaseBuilding(bld, hasCorePB) then
+                dg.own = dg.own + 1
+                local nearD2
+                for _, u in ipairs(units) do
+                    if u.oh and u.oh ~= aiHouse and not allied(aiHouse, u.oh)
+                        and not util.is_neutral_house(u.oh)
+                        and not util.CIVIL_TYPES[u.t]
+                        and not HARVESTER_TYPES[u.t] and not SmartAI._NAVAL_TYPES[u.t]
+                        and not MCV_TYPES[u.t]
+                        and (u.k == "unit" or u.k == "infantry"
+                            or u.k == "aircraft")
+                        and u.hasPos then
+                        local d2 = dist2(bld.x, bld.y, u.x, u.y)
+                        if d2 <= RALLY_THREAT_R2 and (not nearD2 or d2 < nearD2) then
+                            nearD2 = d2
+                        end
+                    end
+                end
+                if nearD2 then
+                    dg.threatened = dg.threatened + 1
+                    if not bestB or nearD2 < dg.bestD2
+                        or (nearD2 == dg.bestD2 and bld.id < bestB.id) then
+                        bestB, dg.bestD2 = bld, nearD2
+                    end
+                end
+            end
+        end
+        if bestB then
+            pendingBreach[aiHouse] = bestB
+            dg.bId, dg.bType = bestB.id, tostring(bestB.t)
+        end
+    end
+
+    -- ONE shared construction-control gate per AI house per tick.
+    for _, h in ipairs(aiHouses) do
+        local active = SmartAI.constructionControlActive(frame, h, units, buildings)
+        if type(AI) == "table" and type(AI.SetConstructionControl) == "function" then
+            pcall(AI.SetConstructionControl, h, active)
+        end
+    end
+
+    -- EARLY WARNING: outer-ring approach detection + proactive intercept.
+    SmartAI.EarlyWarning.tick(frame, aiHouses, units, buildings, allied, tryClaim)
+
     -- CONSTRUCTION DIRECTOR: SmartAI owns AI base construction (see block
     -- above). Same tick snapshot; the engine still does progress/placement.
-    SmartAI.BuildDirector.tick(frame, aiHouses, units, buildings)
+    SmartAI.BuildDirector.tick(frame, aiHouses, units, buildings, tryClaim)
 
     -- PRODUCTION DIRECTOR: SmartAI owns AI unit production decisions. Same
     -- tick snapshot; the engine still builds and exits finished units.
@@ -2873,39 +4196,12 @@ function SmartAI.Update(frame)
 
     -- ATTACK DIRECTOR: adaptive waves scored against the enemy base
     -- defense estimate; same tick snapshot.
-    SmartAI.AttackDirector.tick(frame, aiHouses, units, buildings)
+    SmartAI.AttackDirector.tick(frame, aiHouses, units, buildings, pendingBreach)
 
-    -- M2-C2 ARBITER (tick-claim registry): ONE authority deciding which
-    -- site owns a unit THIS tick. Priority = file order below (codified
-    -- status quo, not a rebalance — severity retuning is C4):
-    --   GUARD > DEFENSE(+MARCH) > ESCORT > GARRISON > RALLY > RADEVAC
-    --     > MINER > RECALL > RAID.
-    -- RADEVAC sits below RALLY (a live breach kills faster than attrition);
-    -- MINER sits below RADEVAC (evacuees outrank ore) and above RECALL
-    -- (a working miner is not a quiet-home surplus). NOTE: file order is
-    -- ESCORT > GARRISON > RADEVAC > MINER, all inside the Officer loop,
-    -- hence all above RALLY (Commander acts after the Officer).
-    -- Every drafting site must tryClaim() before ordering and skip on
-    -- conflict; the skipped site counts arbSkips for the per-tick ARBITER
-    -- summary. Tick-local by construction: nothing survives the tick, so
-    -- cross-match leakage is impossible and no reset entry is needed.
-    -- Persistent role memory (escort/defense/guard/raid across ticks)
-    -- stays in isOfficerAssigned — claims only stop SAME-tick double
-    -- orders (proven gaps: RALLY↔RECALL on the idle-far pool when breach
-    -- and presence coexist, GARRISON double-send across buildings).
-    -- MARCH↔RAID need no arbitration: march pool and raid form both honor
-    -- isOfficerAssigned and their gates (confirmed intrusion vs quiet
-    -- home) are mutually exclusive — verified by audit 2026-09-25.
-    local claimTick = {}
-    local arbSkips = {}
-    local function tryClaim(id, site)
-        if claimTick[id] then
-            arbSkips[site] = (arbSkips[site] or 0) + 1
-            return false
-        end
-        claimTick[id] = site
-        return true
-    end
+    -- NAVAL DIRECTOR: water denial (blockade/subs, own-yard defense,
+    -- bombardment after sea control). Ships are excluded from every
+    -- land pool above, so this layer owns them exclusively.
+    if SmartAI.NavalDirector then SmartAI.NavalDirector.tick(frame, aiHouses, units, buildings) end
 
     -- STRATEGIC DEFEAT DETECTION (Phase 1: latch + order silence only).
     -- Contract: no Barracks AND no War Factory AND no MCV/CY → surrendered.
@@ -2942,7 +4238,7 @@ function SmartAI.Update(frame)
                         and not util.CIVIL_TYPES[e.t]
                         and (e.k == "unit" or e.k == "infantry"
                             or e.k == "aircraft")
-                        and not HARVESTER_TYPES[e.t]
+                        and not HARVESTER_TYPES[e.t] and not SmartAI._NAVAL_TYPES[e.t]
                         and not MCV_TYPES[e.t] and e.hasPos then
                         if e.oh == aiHouse then
                             ownFighters = ownFighters + 1
@@ -3294,71 +4590,6 @@ function SmartAI.Update(frame)
         ::next_mcv::
     end
 
-    -- COMMANDER recon (base): breach detection feeds the shared blackboard.
-    -- pendingBreach is same-scan only (building userdata never persists).
-    -- Officer runs before Commander acts, so the rally below sees fresh
-    -- Officer assignments and stands off them (mutual coordination).
-    --
-    -- TRIGGER 2026-09-26: proximity, NOT HP. See RALLY_THREAT_R for why the
-    -- old "below 85% max HP" rule was a sampling race that silently produced
-    -- zero rallies in two consecutive live matches.
-    --
-    -- Aircraft ARE part of the threat set on purpose: the old HP rule caught
-    -- bombing damage, and DEFENSE_KINDS excludes aircraft, so reusing the
-    -- point-defense filter here would have silently dropped air cover.
-    -- Harvesters and MCVs are excluded (economy and construction, not
-    -- attackers); civilians and non-defenders never count.
-    --
-    -- Most-threatened building wins (smallest hostile distance, id
-    -- tiebreak) so the rally goes to the flank actually being hit instead of
-    -- whichever building happened to come first in snapshot order.
-    --
-    -- RALLYDIAG (diagnostic only) reports every stage of the rally causal
-    -- chain so a missing RALLY_BREACH names the stage that stopped it.
-    local pendingBreach, rallyDiag = {}, {}
-    for _, aiHouse in ipairs(aiHouses) do
-        local dg = {
-            own = 0, threatened = 0, bestD2 = 0, bId = 0, bType = "",
-            poolOwn = 0, poolIdle = 0, poolFar = 0, poolFree = 0,
-            poolFresh = 0, claims = 0, orders = 0,
-            sameSpot = false, capElapsed = false, since = 0,
-        }
-        rallyDiag[aiHouse] = dg
-        local bestB
-        for _, bld in ipairs(buildings) do
-            if bld.oh == aiHouse and bld.hasPos then
-                dg.own = dg.own + 1
-                local nearD2
-                for _, u in ipairs(units) do
-                    if u.oh and u.oh ~= aiHouse and not allied(aiHouse, u.oh)
-                        and not util.is_neutral_house(u.oh)
-                        and not util.CIVIL_TYPES[u.t]
-                        and not HARVESTER_TYPES[u.t]
-                        and not MCV_TYPES[u.t]
-                        and (u.k == "unit" or u.k == "infantry"
-                            or u.k == "aircraft")
-                        and u.hasPos then
-                        local d2 = dist2(bld.x, bld.y, u.x, u.y)
-                        if d2 <= RALLY_THREAT_R2 and (not nearD2 or d2 < nearD2) then
-                            nearD2 = d2
-                        end
-                    end
-                end
-                if nearD2 then
-                    dg.threatened = dg.threatened + 1
-                    if not bestB or nearD2 < dg.bestD2
-                        or (nearD2 == dg.bestD2 and bld.id < bestB.id) then
-                        bestB, dg.bestD2 = bld, nearD2
-                    end
-                end
-            end
-        end
-        if bestB then
-            pendingBreach[aiHouse] = bestB
-            dg.bId, dg.bType = bestB.id, tostring(bestB.t)
-        end
-    end
-
     -- OFFICER (units): maneuvers, pullbacks, observation. Never touches base.
     -- Capture-aware valuables guard (see header block). Per AI house:
     -- valuable unit + nearby observable capturer + lone exposure
@@ -3406,7 +4637,7 @@ function SmartAI.Update(frame)
         end
         local cx, cy, n = 0, 0, 0
         for _, e in ipairs(tagged) do
-            if not HARVESTER_TYPES[e.t] and not MCV_TYPES[e.t]
+            if not HARVESTER_TYPES[e.t] and not SmartAI._NAVAL_TYPES[e.t] and not MCV_TYPES[e.t]
                 and not ARTILLERY_TYPES[e.t] then
                 cx, cy, n = cx + e.x, cy + e.y, n + 1
             end
@@ -3476,7 +4707,7 @@ function SmartAI.Update(frame)
             local innerName = c4PresetName(ph)
             local isSurr = surrendered[aiHouse] ~= nil
             local state
-            if not P.defense then state = "OFF_NO_DEFENSE"
+            if not ph.defense then state = "OFF_NO_DEFENSE"
             elseif not ph.intruderR then state = "OFF_NO_INTRUDER_R"
             elseif isSurr then state = "OFF_SURRENDERED"
             else state = "ON" end
@@ -3488,7 +4719,7 @@ function SmartAI.Update(frame)
                 #aiHouses, tostring(aiHouse:GetName()), outerName, innerName,
                 c4RawDifficulty(aiHouse),
                 ph.intruderR and tostring(ph.intruderR) or "nil",
-                tostring(P.defense == true),
+                tostring(ph.defense == true),
                 tostring(ph.intruderR ~= nil),
                 tostring(isSurr),
                 state, tostring(innerName ~= outerName),
@@ -3504,18 +4735,10 @@ function SmartAI.Update(frame)
     -- consecutive scans; fighting units (IsAttacking) are never yanked,
     -- unknown attack state means skip. Defender bookkeeping feeds
     -- isOfficerAssigned, so escort and rally below stand off defenders.
-    if P.defense then
-    -- Superweapon buildings get a wider detection radius and a severity
-    -- bonus (step 1 of the SW program: build + guard; readiness/squad/
-    -- launch are later steps). Losing a SW building also loses the house's
-    -- strategic strike, so threats near one escalate faster.
-    local SW_TYPES = {
-        GAWEAT = true, GACSPH = true, NAMISL = true, NAIRON = true,
-        YAGNTC = true, YAPPET = true,
-    }
+    do -- per-house gate inside (no global P.defense gate)
     for _, aiHouse in ipairs(aiHouses) do
         local P = paramsFor(aiHouse) -- per-house preset (Beta M1)
-        if not P.intruderR then goto next_defense end -- easy preset: layer off
+        if not P.defense or not P.intruderR then goto next_defense end
         if surrendered[aiHouse] then goto next_defense end -- Phase 1: silence
         local aiName = aiHouse:GetName()
         local home = {}
@@ -3539,10 +4762,11 @@ function SmartAI.Update(frame)
                 if u.oh and u.oh ~= aiHouse and not allied(aiHouse, u.oh)
                     and not util.is_neutral_house(u.oh)
                     and not util.CIVIL_TYPES[u.t]
+                    and not typeIn(SmartAI._NAVAL_TYPES, u.t)
                     and DEFENSE_KINDS[u.k] and u.hasPos then
                     for _, b in ipairs(home) do
                         local lim2 = P.intruderR * P.intruderR
-                        if typeIn(SW_TYPES, b.t) then lim2 = lim2 * 2.25 end
+                        if typeIn(SmartAI._SW_TYPES, b.t) then lim2 = lim2 * 2.25 end
                         if dist2(u.x, u.y, b.x, b.y) <= lim2 then
                             intruders[#intruders + 1] = u
                             break
@@ -3599,7 +4823,7 @@ function SmartAI.Update(frame)
                 -- SW guard priority: a threat inside the widened SW radius
                 -- escalates the whole response one notch sooner.
                 for _, b in ipairs(home) do
-                    if typeIn(SW_TYPES, b.t)
+                    if typeIn(SmartAI._SW_TYPES, b.t)
                         and dist2(it.x, it.y, b.x, b.y) <= P.intruderR * P.intruderR * 2.25 then
                         sevScore = sevScore + 2.5
                         break
@@ -3754,7 +4978,7 @@ function SmartAI.Update(frame)
                 local poolFar, poolBusy, poolTaken, poolOfficer = 0, 0, 0, 0
                 for _, u in ipairs(units) do
                     if u.oh == aiHouse and u.k == "unit" and u.hasPos
-                        and not HARVESTER_TYPES[u.t] and not MCV_TYPES[u.t]
+                        and not HARVESTER_TYPES[u.t] and not SmartAI._NAVAL_TYPES[u.t] and not MCV_TYPES[u.t]
                         and not ARTILLERY_TYPES[u.t] then
                         if dist2(u.x, u.y, bx, by) > ADAPT_PULL_MIN_DIST * ADAPT_PULL_MIN_DIST then
                             poolFar = poolFar + 1
@@ -3849,7 +5073,7 @@ function SmartAI.Update(frame)
                 local poolNear, poolBusy, poolOfficer, poolRecent = 0, 0, 0, 0
                 for _, u in ipairs(units) do
                     if u.oh == aiHouse and u.k == "unit" and u.hasPos
-                        and not HARVESTER_TYPES[u.t] and not MCV_TYPES[u.t]
+                        and not HARVESTER_TYPES[u.t] and not SmartAI._NAVAL_TYPES[u.t] and not MCV_TYPES[u.t]
                         and not ARTILLERY_TYPES[u.t] then
                         local d2 = dist2(u.x, u.y, bx, by)
                         if d2 <= recR2 then
@@ -3941,10 +5165,16 @@ function SmartAI.Update(frame)
                     -- waited). Jets (aircraft kind) were never eligible.
                     local kindOk = (u.k == "unit" and not AIR_RAIDERS[u.t])
                         or (airJob and u.k == "infantry" and AA_TYPES[u.t])
-                    if u.oh == aiHouse and u.idle
-                        and (not isOfficerAssigned(u.id) or holdingIt)
+                    local ewRec = SmartAI._earlyWarnHeld
+                        and SmartAI._earlyWarnHeld[u.id]
+                    local ewHeld = ewRec ~= nil
+                    local ewOrderedNow = type(ewRec) == "table"
+                        and ewRec.orderedFrame == frame
+                    if u.oh == aiHouse and not ewOrderedNow
+                        and (u.idle or (not u.idle and u.attacking == false))
+                        and (not isOfficerAssigned(u.id) or holdingIt or ewHeld)
                         and not takenDef[u.id] and kindOk
-                        and not HARVESTER_TYPES[u.t] and not MCV_TYPES[u.t]
+                        and not HARVESTER_TYPES[u.t] and not SmartAI._NAVAL_TYPES[u.t] and not MCV_TYPES[u.t]
                         and not ARTILLERY_TYPES[u.t] and not HERO_TYPES[u.t]
                         and u.hasPos then
                         local d2 = dist2(u.x, u.y, it.x, it.y)
@@ -3962,10 +5192,14 @@ function SmartAI.Update(frame)
                             return (aa and true or false)
                         end
                     end
+                    local ia = a.u.idle == true
+                    local ib = b.u.idle == true
+                    if ia ~= ib then return ia end
                     if a.d2 ~= b.d2 then return a.d2 < b.d2 end
                     return a.u.id < b.u.id
                 end)
                 local assigned = 0
+                local newAssigned = 0
                 for _, c in ipairs(cands) do
                     local ds = defenseState[c.u.id]
                     if ds and ds.targetId == it.id
@@ -4001,6 +5235,9 @@ function SmartAI.Update(frame)
                             end
                         end
                         if claimed and ordered then
+                                    if SmartAI._earlyWarnHeld then
+                                        SmartAI._earlyWarnHeld[c.u.id] = nil
+                                    end
                                     defenseState[c.u.id] = {
                                         targetId = it.id, orderedFrame = frame,
                                         -- M2-C4: the owning house, so the
@@ -4019,6 +5256,7 @@ function SmartAI.Update(frame)
                                     end
                             takenDef[c.u.id] = true
                             assigned = assigned + 1
+                            newAssigned = newAssigned + 1
                             diagOrder(frame, "POINT_DEFENSE", c.u, "Attack",
                                 string.format("target=%s type=%s", tostring(it.id), tostring(it.t)))
                             local actual = readbackTargetId(c.u.u)
@@ -4035,24 +5273,51 @@ function SmartAI.Update(frame)
                         end
                     end
                 end
-                if assigned > 0 then
+                if newAssigned > 0 then
                     local alert = string.format(
                         "[AI Commander - %s] Base defense: %d defender(s) on %s#%s!",
-                        tostring(aiName), assigned, tostring(it.t), tostring(it.id))
+                        tostring(aiName), newAssigned, tostring(it.t), tostring(it.id))
                     Engine.PrintMessage(alert)
                     print("[LuaAPI] " .. alert)
                 end
             end
 
-            -- Tier 2: confirmed intrusion pulls marching ground units home.
+            -- Tier 2: confirmed intrusion pulls marching ground units
+            -- home (0-30 cell dead zone closed when the base is threatened:
+            -- any marching-not-fighting unit not already at the rally point
+            -- is recalled, cooldown-limited).
             if confirmed and P.marchRecall then
                 for _, u in ipairs(units) do
                     if u.oh == aiHouse and not u.idle and u.attacking == false
                         and u.k == "unit"
-                        and not HARVESTER_TYPES[u.t] and not MCV_TYPES[u.t]
-                        and not ARTILLERY_TYPES[u.t]
+                        and not HARVESTER_TYPES[u.t] and not SmartAI._NAVAL_TYPES[u.t] and not MCV_TYPES[u.t]
+                        and not ARTILLERY_TYPES[u.t] and not AIR_RAIDERS[u.t]
                         and not isOfficerAssigned(u.id) and u.hasPos
-                        and dist2(u.x, u.y, bx, by) > RECALL_FAR * RECALL_FAR then
+                        and dist2(u.x, u.y, bx, by) > 18 * 18 then
+                        -- Skip units closer to an active EarlyWarning flank
+                        -- or a POINT_DEFENSE intruder than to the base.
+                        local closerToFront = false
+                        if SmartAI.EarlyWarning and SmartAI.EarlyWarning.isActive(aiHouse) then
+                            local _, _, _ = nil
+                            local inspEW = SmartAI.EarlyWarning.inspect()
+                            local a = type(inspEW) == "table" and inspEW[aiHouse] or nil
+                            if a and a.bx and a.by then
+                                if dist2(u.x, u.y, a.bx, a.by) < dist2(u.x, u.y, bx, by) then
+                                    closerToFront = true
+                                end
+                            end
+                        end
+                        if closerToFront then goto next_march_unit end
+                        if #intruders > 0 then
+                            local minIntr = nil
+                            for _, it in ipairs(intruders) do
+                                local d = dist2(u.x, u.y, it.x, it.y)
+                                if not minIntr or d < minIntr then minIntr = d end
+                            end
+                            if minIntr and minIntr < dist2(u.x, u.y, bx, by) then
+                                goto next_march_unit
+                            end
+                        end
                         local rs = recallState[u.id]
                         if not rs or frame - rs.orderedFrame >= P.redirectEvery then
                             if tryClaim(u.id, "MARCH")
@@ -4069,6 +5334,7 @@ function SmartAI.Update(frame)
                             end
                         end
                     end
+                ::next_march_unit::
                 end
             end
 
@@ -4164,7 +5430,7 @@ function SmartAI.Update(frame)
         end
         ::next_defense::
     end
-    end -- P.defense
+    end -- per-house defense gate
 
     -- Commander + Officer share this scan (no extra World calls).
     -- Split: Commander takes base defense, Officer takes unit escort.
@@ -4367,7 +5633,7 @@ function SmartAI.Update(frame)
                             if c.id ~= e.id and not taken[c.id]
                                 and (c.idle or c.attacking == false)
                                 and not isOfficerAssigned(c.id)
-                                and not HARVESTER_TYPES[c.t] and not MCV_TYPES[c.t]
+                                and not HARVESTER_TYPES[c.t] and not SmartAI._NAVAL_TYPES[c.t] and not MCV_TYPES[c.t]
                                 and not ARTILLERY_TYPES[c.t] and c.hasPos then
                                 local d2 = dist2(c.x, c.y, e.x, e.y)
                                 if d2 <= ESCORT_DRAFT_RADIUS * ESCORT_DRAFT_RADIUS then
@@ -4385,6 +5651,9 @@ function SmartAI.Update(frame)
                             if need > 0 then
                                 if tryClaim(g.id, "ESCORT") and orderMove(g, e.x, e.y) then
                                     st.guards[#st.guards + 1] = g.id
+                                    if SmartAI._assignedSet then
+                                        SmartAI._assignedSet[g.id] = true
+                                    end
                                     taken[g.id] = true
                                     added = added + 1
                                     need = need - 1
@@ -4540,9 +5809,35 @@ function SmartAI.Update(frame)
         end -- P.escort
 
         if P.garrison then
+        -- Cross-bunker dedup cleanup.
+        do
+            local alive = {}
+            for _, u in ipairs(units) do alive[u.id] = u end
+            for uid, bid in pairs(SmartAI._garrisonHeld) do
+                local u = alive[uid]
+                local bx, by, bunkerAlive = nil, nil, false
+                for _, b in ipairs(buildings) do
+                    if b.id == bid and b.hasPos then
+                        bx, by, bunkerAlive = b.x, b.y, true; break
+                    end
+                end
+                if not u or u.alive == false or not bunkerAlive then
+                    SmartAI._garrisonHeld[uid] = nil
+                elseif dist2(u.x, u.y, bx, by) > GARRISON_RADIUS * GARRISON_RADIUS then
+                    SmartAI._garrisonHeld[uid] = nil
+                end
+            end
+        end
+        local function garrisonInfantryOk(t)
+            if HERO_TYPES[t] then return false end
+            if RADEVAC_EXEMPT and RADEVAC_EXEMPT[t] then return false end
+            if t == "ENGINEER" or t == "SENGINEER" or t == "YENGINEER" then return false end
+            if t == "DESO" or t == "ADOG" or t == "DOG" or t == "YDOG" then return false end
+            return true
+        end
         -- COMMANDER: garrison for own defenses (base business; EXPERIMENTAL).
         for _, e in ipairs(ownBlds) do
-            if typeIn(DEFENSE_TYPES, e.t) then
+            if typeIn(SmartAI._GARRISON_TYPES, e.t) then
                 defids[e.id] = true
                 local gs = garrisonState[e.id]
                 if e.hasPos and (not gs or frame - gs.orderedFrame >= GARRISON_EVERY) then
@@ -4564,7 +5859,9 @@ function SmartAI.Update(frame)
                     for _, u in ipairs(units) do
                         if u.k == "infantry" and u.idle and u.oh == aiHouse
                             and u.hasPos and not heldSet[u.id]
-                            and not HERO_TYPES[u.t] -- heroes never garrison
+                            and garrisonInfantryOk(u.t)
+                            and (SmartAI._garrisonHeld[u.id] == nil
+                                or SmartAI._garrisonHeld[u.id] == e.id)
                             and dist2(u.x, u.y, e.x, e.y)
                                 <= GARRISON_REACHED_R2 then
                             held[#held + 1] = u.id
@@ -4576,7 +5873,9 @@ function SmartAI.Update(frame)
                     if need > 0 then
                     for _, u in ipairs(units) do
                         if u.k == "infantry" and u.idle and u.oh == aiHouse and u.hasPos
-                            and not heldSet[u.id] and not HERO_TYPES[u.t] then
+                            and not heldSet[u.id] and garrisonInfantryOk(u.t)
+                            and (SmartAI._garrisonHeld[u.id] == nil
+                                or SmartAI._garrisonHeld[u.id] == e.id) then
                             local d2 = dist2(u.x, u.y, e.x, e.y)
                             if d2 <= GARRISON_RADIUS * GARRISON_RADIUS
                                 and d2 > GARRISON_REACHED_R2 then
@@ -4595,6 +5894,7 @@ function SmartAI.Update(frame)
                         for i = 1, math.min(math.max(need, 0), #cands) do
                             local cu = cands[i].u
                             if tryClaim(cu.id, "GARRISON") and orderMove(cu, e.x, e.y) then
+                                SmartAI._garrisonHeld[cu.id] = e.id
                                 sent = sent + 1
                                 sentIds[#sentIds + 1] = cu.id
                                 diagOrder(frame, "GARRISON", cu, "MoveTo",
@@ -4673,7 +5973,7 @@ function SmartAI.Update(frame)
                             -- HUD, throttled: the player must SEE the AI
                             -- react to the warning (log-only smarts might
                             -- as well not exist). One banner per house per
-                            -- ~15s max, no per-unit spam.
+                            -- ~30s at 30 fps max, no per-unit spam.
                             if frame - (radEvacHud[aiHouse] or -900) >= 900 then
                                 radEvacHud[aiHouse] = frame
                                 local alert = string.format(
@@ -4821,55 +6121,59 @@ function SmartAI.Update(frame)
                     dg.capElapsed = not not capElapsed
                     dg.since = (rs and (frame - (rs.frame or 0))) or 0
                 end
+                for pass = 1, 2 do
                 for _, u in ipairs(units) do
-                    if u.oh == aiHouse and u.k == "unit" and u.hasPos
+                    local passOk = (pass == 1 and u.idle == true)
+                        or (pass == 2 and not u.idle and u.attacking == false)
+                    if passOk and u.oh == aiHouse and u.k == "unit" and u.hasPos
                         -- Unarmed construction/economy never rallies (live
                         -- 2026-10-01: an AMCV ordered into a breach; every
                         -- other layer already excludes these).
-                        and not HARVESTER_TYPES[u.t]
-                        and not MCV_TYPES[u.t] then
-                        if dg then dg.poolOwn = dg.poolOwn + 1 end
-                        if u.idle then
+                        and not HARVESTER_TYPES[u.t] and not SmartAI._NAVAL_TYPES[u.t]
+                        and not MCV_TYPES[u.t] and not AIR_RAIDERS[u.t] then
+                        if dg and pass == 1 then dg.poolOwn = dg.poolOwn + 1 end
+                        if pass == 1 then
                             if dg then dg.poolIdle = dg.poolIdle + 1 end
-                            if dist2(u.x, u.y, bPos.x, bPos.y) > 36.0 then
-                                if dg then dg.poolFar = dg.poolFar + 1 end
-                                if not isOfficerAssigned(u.id) then
-                                    if dg then dg.poolFree = dg.poolFree + 1 end
-                                    if capElapsed or not ids[u.id] then
-                                        if dg then dg.poolFresh = dg.poolFresh + 1 end
-                                        -- Command reserve tank to reinforce the
-                                        -- threatened flank!
-                                        -- MoveTo ONLY, no trailing Hunt (fixed
-                                        -- 2026-09-28 via OpenTS): the mission
-                                        -- queue is a single slot
-                                        -- (MissionClass::Assign_Mission sets
-                                        -- MissionQueue; YRpp MissionClass.h
-                                        -- has one QueuedMission field), so a
-                                        -- back-to-back Hunt overwrote the
-                                        -- queued Move and the reserve hunted
-                                        -- from place instead of rallying to
-                                        -- the breach. Point defense above is
-                                        -- the verified home-defense path
-                                        -- (Attack).
-                                        if tryClaim(u.id, "RALLY") then
-                                            if dg then dg.claims = dg.claims + 1 end
-                                            -- Tracked: the Hunt-fix follow-up
-                                            -- needs GetMission readback on
-                                            -- rally orders (did Move stick?).
-                                            if orderMoveTracked(u, bPos.x, bPos.y,
-                                                "RALLY", frame) then
-                                                ralliedCount = ralliedCount + 1
-                                                if dg then dg.orders = dg.orders + 1 end
-                                                ids[u.id] = true
-                                                diagOrder(frame, "RALLY_BREACH", u, "MoveTo",
-                                                    string.format("dest=%d,%d", bPos.x, bPos.y))
-                                            end
+                        end
+                        if dist2(u.x, u.y, bPos.x, bPos.y) > 36.0 then
+                            if dg and pass == 1 then dg.poolFar = dg.poolFar + 1 end
+                            if not isOfficerAssigned(u.id) then
+                                if dg and pass == 1 then dg.poolFree = dg.poolFree + 1 end
+                                if capElapsed or not ids[u.id] then
+                                    if dg and pass == 1 then dg.poolFresh = dg.poolFresh + 1 end
+                                    -- Command reserve tank to reinforce the
+                                    -- threatened flank!
+                                    -- MoveTo ONLY, no trailing Hunt (fixed
+                                    -- 2026-09-28 via OpenTS): the mission
+                                    -- queue is a single slot
+                                    -- (MissionClass::Assign_Mission sets
+                                    -- MissionQueue; YRpp MissionClass.h
+                                    -- has one QueuedMission field), so a
+                                    -- back-to-back Hunt overwrote the
+                                    -- queued Move and the reserve hunted
+                                    -- from place instead of rallying to
+                                    -- the breach. Point defense above is
+                                    -- the verified home-defense path
+                                    -- (Attack).
+                                    if tryClaim(u.id, "RALLY") then
+                                        if dg then dg.claims = dg.claims + 1 end
+                                        -- Tracked: the Hunt-fix follow-up
+                                        -- needs GetMission readback on
+                                        -- rally orders (did Move stick?).
+                                        if orderMoveTracked(u, bPos.x, bPos.y,
+                                            "RALLY", frame) then
+                                            ralliedCount = ralliedCount + 1
+                                            if dg then dg.orders = dg.orders + 1 end
+                                            ids[u.id] = true
+                                            diagOrder(frame, "RALLY_BREACH", u, "MoveTo",
+                                                string.format("dest=%d,%d", bPos.x, bPos.y))
                                         end
                                     end
                                 end
                             end
                         end
                     end
+                end
                 end
                 rallyState[aiHouse] = { x = bPos.x, y = bPos.y, frame = frame, ids = ids }
                 if ralliedCount > 0 then
@@ -4949,9 +6253,10 @@ function SmartAI.Update(frame)
     -- V3/Kirov-only: a parked enemy army must pull home every idle tank,
     -- not just artillery). Harvesters/MCVs are never recalled. Engaged
     -- units are never yanked — holding those needs an order lease.
-    if P.recall then
+    do -- per-house recall gate inside
     for _, aiHouse in ipairs(aiHouses) do
         local P = paramsFor(aiHouse) -- per-house preset (Beta M1)
+        if not P.recall then goto next_recall end
         if surrendered[aiHouse] then goto next_recall end -- Phase 1: silence
         local aiName = aiHouse:GetName()
         local bx, by, bn = 0, 0, 0
@@ -4966,23 +6271,28 @@ function SmartAI.Update(frame)
             for _, u in ipairs(units) do
                 if u.oh and u.oh ~= aiHouse and not allied(aiHouse, u.oh)
                     and not util.is_neutral_house(u.oh)
-                    and not util.CIVIL_TYPES[u.t] and u.hasPos
+                    and not util.CIVIL_TYPES[u.t]
+                    and not typeIn(SmartAI._NAVAL_TYPES, u.t) and u.hasPos
                     and dist2(u.x, u.y, bx, by)
                         <= RECALL_THREAT_RADIUS * RECALL_THREAT_RADIUS then
                     hostiles = hostiles + 1
                 end
             end
             if hostiles >= RECALL_THREAT_N then
+                local recallCd = math.max(RECALL_EVERY, P.redirectEvery or 0)
                 for _, u in ipairs(units) do
-                    if u.oh == aiHouse and u.idle and u.hasPos then
+                    if u.oh == aiHouse and u.hasPos
+                        and (u.idle or (not u.idle and u.attacking == false)) then
                         local recallable = RECALL_TYPES[u.t]
                             or (u.k == "unit"
-                                and not HARVESTER_TYPES[u.t]
-                                and not MCV_TYPES[u.t])
+                                and not HARVESTER_TYPES[u.t] and not SmartAI._NAVAL_TYPES[u.t]
+                                and not MCV_TYPES[u.t] and not AIR_RAIDERS[u.t])
                         if recallable and not isOfficerAssigned(u.id) then
-                            if dist2(u.x, u.y, bx, by) > RECALL_FAR * RECALL_FAR then
+                            -- 0-30 cell dead zone closed when threatened:
+                            -- recall any unit not already at the base centre.
+                            if dist2(u.x, u.y, bx, by) > 4 then
                                 local rs = recallState[u.id]
-                                if not rs or frame - rs.orderedFrame >= RECALL_EVERY then
+                                if not rs or frame - rs.orderedFrame >= recallCd then
                                     if tryClaim(u.id, "RECALL")
                                         and orderMove(u, math.floor(bx + 0.5), math.floor(by + 0.5)) then
                                         recallState[u.id] = { orderedFrame = frame }
@@ -5005,7 +6315,7 @@ function SmartAI.Update(frame)
         end
         ::next_recall::
     end
-    end -- P.recall
+    end -- per-house recall gate
 
     -- WAVE-SHEPHERD (M3 initiative protection, same P.recall family):
     -- vanilla attack waves march into prepared counters and feed (free
@@ -5019,9 +6329,10 @@ function SmartAI.Update(frame)
     -- Claims "MARCH" (defense tier, like march-recall); shares
     -- recallState memory + RECALL_EVERY cadence with base-threat
     -- recall (one memory for "we sent this one home").
-    if P.recall then
+    do -- per-house shepherd gate inside
     for _, aiHouse in ipairs(aiHouses) do
         local P = paramsFor(aiHouse) -- per-house preset (Beta M1)
+        if not P.recall then goto next_shepherd end
         if surrendered[aiHouse] then goto next_shepherd end
         local aiName = aiHouse:GetName()
         local bx, by, bn = 0, 0, 0
@@ -5036,7 +6347,7 @@ function SmartAI.Update(frame)
         for _, e in ipairs(units) do
             if e.oh == aiHouse and e.k == "unit" and e.hasPos
                 and not e.idle and e.attacking == false
-                and not HARVESTER_TYPES[e.t] and not MCV_TYPES[e.t]
+                and not HARVESTER_TYPES[e.t] and not SmartAI._NAVAL_TYPES[e.t] and not MCV_TYPES[e.t]
                 and not ARTILLERY_TYPES[e.t]
                 and dist2(e.x, e.y, bx, by) > WAVE_FAR * WAVE_FAR
                 and not isOfficerAssigned(e.id) then
@@ -5045,7 +6356,7 @@ function SmartAI.Update(frame)
                 for _, m in ipairs(units) do
                     if m.oh == aiHouse and m.k == "unit" and m.hasPos
                         and not m.idle and m.attacking == false
-                        and not HARVESTER_TYPES[m.t]
+                        and not HARVESTER_TYPES[m.t] and not SmartAI._NAVAL_TYPES[m.t]
                         and not MCV_TYPES[m.t]
                         and not ARTILLERY_TYPES[m.t]
                         and dist2(m.x, m.y, e.x, e.y)
@@ -5062,7 +6373,8 @@ function SmartAI.Update(frame)
                         if u.oh and u.oh ~= aiHouse
                             and not allied(aiHouse, u.oh)
                             and not util.is_neutral_house(u.oh)
-                            and not util.CIVIL_TYPES[u.t] and u.hasPos
+                            and not util.CIVIL_TYPES[u.t]
+                            and not typeIn(SmartAI._NAVAL_TYPES, u.t) and u.hasPos
                             and (u.k == "unit" or u.k == "infantry"
                                 or u.k == "aircraft") then
                             if dist2(u.x, u.y, e.x, e.y)
@@ -5112,7 +6424,7 @@ function SmartAI.Update(frame)
         end
         ::next_shepherd::
     end
-    end -- P.recall shepherd
+    end -- per-house shepherd gate
 
     -- M2-C1 BELIEF UPDATE (grudge slice): HP drops and kills of own
     -- economy with an enemy near are attributed to the nearest hostile
@@ -5120,9 +6432,10 @@ function SmartAI.Update(frame)
     -- without a consumer decision path is not kept. Event + update share
     -- one throttled line (per-victim cooldown); repairs/new sightings
     -- only refresh the prev-tick store, never count.
-    if P.raid then
+    do -- per-house belief gate inside
     for _, aiHouse in ipairs(aiHouses) do
         local P = paramsFor(aiHouse) -- per-house preset (Beta M1)
+        if not P.raid then goto next_belief end
         if surrendered[aiHouse] then goto next_belief end
         local aiName = aiHouse:GetName()
         -- Per-house snapshot store. Created on first sight of the house so
@@ -5219,7 +6532,7 @@ function SmartAI.Update(frame)
         end
         ::next_belief::
     end
-    end -- P.raid belief
+    end -- per-house belief gate
 
 -- Raid value multiplier for candidates owned by a grudged house.
 -- Returns mult + count (1.0 + 0 when no memory — decision unchanged).
@@ -5257,13 +6570,14 @@ end
     -- unit stays in combat instead of chasing choppers to death.
     -- Cooldown-gated (no re-issue inside the window), skips assigned
     -- roles and non-combat types. Gated on P.defense.
-    if P.defense then
+    do -- per-house retaliate gate inside
     for _, aiHouse in ipairs(aiHouses) do
         local P = paramsFor(aiHouse) -- per-house preset (Beta M1)
+        if not P.defense then goto next_retal end
         if surrendered[aiHouse] then goto next_retal end
         for _, e in ipairs(units) do
             if e.oh == aiHouse and e.k == "unit" and e.hasPos
-                and not HARVESTER_TYPES[e.t] and not MCV_TYPES[e.t]
+                and not HARVESTER_TYPES[e.t] and not SmartAI._NAVAL_TYPES[e.t] and not MCV_TYPES[e.t]
                 and not ARTILLERY_TYPES[e.t]
                 and not isOfficerAssigned(e.id) then
                 local prev = combatSeen[e.id]
@@ -5284,6 +6598,7 @@ end
                             and not allied(aiHouse, u.oh)
                             and not util.is_neutral_house(u.oh)
                             and not util.CIVIL_TYPES[u.t]
+                            and not typeIn(SmartAI._NAVAL_TYPES, u.t)
                             and (u.k == "unit" or u.k == "infantry"
                                 or u.k == "aircraft")
                             and u.hasPos then
@@ -5318,7 +6633,7 @@ end
         end
         ::next_retal::
     end
-    end -- P.defense retaliate
+    end -- per-house retaliate gate
 
     -- BOMBER FOCUS (user case 2026-09-25): an AI bomber holding a troop
     -- target while an enemy building sits within FOCUS_R ignores the
@@ -5328,20 +6643,22 @@ end
     -- (Tier-1 filter above) — this is their only SmartAI steering.
     local BOMBER_FOCUS_R = 25
     local BOMBER_FOCUS_EVERY = 300
-    if P.defense or P.raid then
+    do -- per-house focus gate inside
     for _, aiHouse in ipairs(aiHouses) do
         local P = paramsFor(aiHouse) -- per-house preset (Beta M1)
+        if not (P.defense or P.raid) then goto next_focus end
         if surrendered[aiHouse] then goto next_focus end
         for _, e in ipairs(units) do
             if e.oh == aiHouse and e.hasPos
                 and (AIR_RAIDERS[e.t] or e.k == "aircraft")
                 and e.t ~= "V3"
+                and e.t ~= "SPYP" and e.t ~= "DMISL" and e.t ~= "CMISL"
                 and not isOfficerAssigned(e.id) then
                 local fs = focusState[e.id]
                 if not fs or frame - (fs.orderedFrame or 0) >= BOMBER_FOCUS_EVERY then
                     local okT, tgt = pcall(e.u.GetTarget, e.u)
                     local curKind = nil
-                    if okT and tgt then
+                    if okT and tgt and type(tgt) ~= "function" then
                         local okK, kk = pcall(tgt.GetKind, tgt)
                         if okK then curKind = kk end
                     end
@@ -5387,10 +6704,10 @@ end
     -- group home instead of dying in place. Members are id-tracked and count
     -- as officer-assigned, so escort/rally/recall stand off them.
     -- Easy preset: raid off (rally only). v1 scope: economy only, no meat.
-    if P.raid then
+    do -- per-house raid gate inside
     for _, aiHouse in ipairs(aiHouses) do
         local P = paramsFor(aiHouse) -- per-house preset (Beta M1)
-        if not P.raidEvery then goto next_raid end -- easy preset: raid off
+        if not P.raid or not P.raidEvery then goto next_raid end -- easy: raid off
         if surrendered[aiHouse] then
             if raidGroups[aiHouse] then
                 raidGroups[aiHouse]:reset()
@@ -5423,7 +6740,7 @@ end
             if u.oh == humanPlayer and u.hasPos
                 and (u.k == "unit" or u.k == "infantry"
                     or u.k == "aircraft")
-                and not HARVESTER_TYPES[u.t] and not MCV_TYPES[u.t]
+                and not HARVESTER_TYPES[u.t] and not SmartAI._NAVAL_TYPES[u.t] and not MCV_TYPES[u.t]
                 and not util.CIVIL_TYPES[u.t] then
                 playerCombat = playerCombat + 1
             end
@@ -5439,6 +6756,7 @@ end
                 or (playerCombat == 0 and playerEcon > 0))
             and frame - (lastCounter[aiHouse] or -PUNCH_COOLDOWN)
                 >= PUNCH_COOLDOWN
+            and frame >= 6000 -- opening grace: starting armies are not "bled dry"
         local quietSince = frame - (lastThreatFrame[aiHouse] or 0)
         local st = raidState[aiHouse]
         -- Live members, re-resolved from this tick's snapshot.
@@ -5519,10 +6837,14 @@ end
             -- members re-enter pools by mission state). Re-form needs a
             -- quiet home again. Severity read from this tick's defense
             -- pass (runs earlier), not recomputed here.
-            if defSevLevel[aiHouse] == "HIGH" then
+            local ewInner = SmartAI.EarlyWarning
+                and SmartAI.EarlyWarning.isInner(aiHouse)
+            if defSevLevel[aiHouse] == "HIGH" or ewInner then
                 dlog("RAID_STANDDOWN", frame, string.format(
-                    "house=%s members=%d reason=HOME_HIGH",
-                    tostring(aiName), #live))
+                    "house=%s members=%d reason=%s",
+                    tostring(aiName), #live,
+                    defSevLevel[aiHouse] == "HIGH"
+                        and "HOME_HIGH" or "APPROACH_INNER"))
                 raidState[aiHouse] = nil
                 raidCooldownUntil[aiHouse] = frame + P.raidEvery
                 if raidGroups[aiHouse] then
@@ -5539,6 +6861,14 @@ end
             if not grp then
                 grp = ForceGroup.newGroup({
                     id = "raid", radius = 18, pulseEvery = P.scan,
+                    -- Raid commitment: the default Tactical thresholds
+                    -- (continue 1.5 / retreat 0.7) make raiders turn home
+                    -- at near-parity contact before firing at the target
+                    -- (live 2026-12-14: ratio 0.68 at GAPOWR -> retreat,
+                    -- zero buildings damaged, looped all match). Formation
+                    -- gate already refuses hopeless launches; once out,
+                    -- only a truly lost fight (<0.45) breaks off.
+                    continueRatio = 1.1, retreatRatio = 0.45,
                     getHouse = houseGetter(aiHouse),
                 })
                 for _, m in ipairs(live) do grp:add_member_by_id(m.id) end
@@ -5599,6 +6929,24 @@ end
             -- hostilesNear stays as log context only.
             local wantRetreat = (res.decision == "retreat"
                 or res.decision == "disengage")
+            -- Commitment: a raid already in weapon range of its target
+            -- finishes the job unless truly mauled (ratio <= 0.25).
+            -- Without this, near-parity contact at the target still
+            -- breaks off before destroying the building (live loops
+            -- 2026-12-14: retreat at 0.38-0.39 with half the group alive).
+            if wantRetreat and st.targetId then
+                local tgt = findSnap(units, st.targetId)
+                    or findSnap(buildings, st.targetId)
+                local ratio = res.metrics and res.metrics.ratio
+                if tgt and ratio and ratio > 0.25 then
+                    for _, m in ipairs(live) do
+                        if dist2(m.x, m.y, tgt.x, tgt.y) <= 100 then
+                            wantRetreat = false
+                            break
+                        end
+                    end
+                end
+            end
             if wantRetreat then
                 if not st.retreating
                     or frame - (st.orderedFrame or 0) >= P.raidEvery then
@@ -5748,6 +7096,9 @@ end
             -- when the breach lifts). Keeps fresh releases flowing to the
             -- rally instead of being drafted mid-handoff.
             if pendingBreach[aiHouse] then goto next_raid end
+            -- Pause RAID_FORM while EarlyWarning is active (incoming push).
+            if SmartAI.EarlyWarning
+                and SmartAI.EarlyWarning.isActive(aiHouse) then goto next_raid end
             -- Form: idle combat surplus first (ID-ordered, deterministic);
             -- vanilla AI rarely leaves armor idle, so marching-but-not-
             -- fighting units (attacking==false, same strictness as march
@@ -5756,7 +7107,7 @@ end
             local pool, march = {}, {}
             for _, u in ipairs(units) do
                 if u.oh == aiHouse and u.k == "unit" and u.hasPos
-                    and not HARVESTER_TYPES[u.t] and not MCV_TYPES[u.t]
+                    and not HARVESTER_TYPES[u.t] and not SmartAI._NAVAL_TYPES[u.t] and not MCV_TYPES[u.t]
                     and not ARTILLERY_TYPES[u.t]
                     and not isOfficerAssigned(u.id)
                     and not claimTick[u.id] then -- M2-C2: claimed earlier
@@ -5785,11 +7136,80 @@ end
                 if #pool >= effN then break end
                 pool[#pool + 1] = m
             end
+            -- Formation superiority gate: do not form into a target area
+            -- we would instantly retreat from (live 2026-12-14: formed
+            -- frame 300 via counterpunch, Tactical ratio 0.69 < 0.7 ->
+            -- retreat before firing, looped all match). Estimate local
+            -- enemy combat value near the best economy target (same
+            -- scoring as the live branch); form only at parity (0.7 =
+            -- Tactical retreatRatio), else cooldown and grow.
+            local gateOk = true
+            local raidHasTarget = false
             if #pool >= (P.raidMin or 3) then
+                local bestT, bestTV, bestTD2 = nil, 0, nil
+                local candPool = {}
+                for _, u in ipairs(units) do candPool[#candPool + 1] = u end
+                for _, b in ipairs(buildings) do candPool[#candPool + 1] = b end
+                for _, cand in ipairs(candPool) do
+                    if cand.oh and cand.oh ~= aiHouse
+                        and not allied(aiHouse, cand.oh)
+                        and not util.is_neutral_house(cand.oh)
+                        and not util.CIVIL_TYPES[cand.t] and cand.hasPos
+                        and not (type(cand.t) == "string"
+                            and cand.t:sub(1, 2) == "CA") then
+                        local mult = grudgeMult(aiHouse, cand.oh)
+                        local v = raidTargetValue(cand) * mult
+                        if v > 0 and dist2(cand.x, cand.y, bx, by)
+                            <= P.raidRange * P.raidRange then
+                            local d2 = dist2(cand.x, cand.y, bx, by)
+                            if v > bestTV or (v == bestTV
+                                and (not bestTD2 or d2 < bestTD2
+                                    or (d2 == bestTD2 and bestT and cand.id < bestT.id))) then
+                                bestT, bestTV, bestTD2 = cand, v, d2
+                            end
+                        end
+                    end
+                end
+                if bestT then
+                    raidHasTarget = true
+                    local raidPow, foePow = 0, 0
+                    for i = 1, math.min(effN, #pool) do
+                        raidPow = raidPow + (pool[i].cost or 0)
+                    end
+                    for _, u in ipairs(units) do
+                        if u.oh and u.oh ~= aiHouse and not allied(aiHouse, u.oh)
+                            and not util.is_neutral_house(u.oh)
+                            and not util.CIVIL_TYPES[u.t] and DEFENSE_KINDS[u.k] and u.hasPos
+                            and dist2(u.x, u.y, bestT.x, bestT.y) <= 900 then
+                            foePow = foePow + (u.cost or 0)
+                        end
+                    end
+                    for _, b in ipairs(buildings) do
+                        if b.oh and b.oh ~= aiHouse and not allied(aiHouse, b.oh)
+                            and not util.is_neutral_house(b.oh) and b.hasPos
+                            and typeIn(DEFENSE_TYPES, b.t)
+                            and dist2(b.x, b.y, bestT.x, bestT.y) <= 900 then
+                            foePow = foePow + (b.cost or 0)
+                        end
+                    end
+                    if foePow > 0 and raidPow < foePow * 0.7 then
+                        gateOk = false
+                        raidCooldownUntil[aiHouse] = frame + P.raidEvery
+                        dlog("RAID_GATE", frame, string.format(
+                            "house=%s target=%s raidPow=%d foePow=%d ratio=%.2f",
+                            tostring(aiName), tostring(bestT.t), raidPow, foePow,
+                            raidPow / foePow))
+                    end
+                end
+            end
+            if gateOk and raidHasTarget and #pool >= (P.raidMin or 3) then
                 local members = {}
                 for i = 1, math.min(effN, #pool) do
                     members[#members + 1] = pool[i].id
                     claimTick[pool[i].id] = "RAID" -- M2-C2: register picks
+                    if SmartAI._assignedSet then
+                        SmartAI._assignedSet[pool[i].id] = true
+                    end
                 end
                 raidState[aiHouse] = {
                     members = members, targetId = nil,
@@ -5833,7 +7253,7 @@ end
                 local poolN, econN = 0, 0
                 for _, u in ipairs(units) do
                     if u.oh == aiHouse and u.k == "unit" and u.hasPos
-                        and not HARVESTER_TYPES[u.t] and not MCV_TYPES[u.t]
+                        and not HARVESTER_TYPES[u.t] and not SmartAI._NAVAL_TYPES[u.t] and not MCV_TYPES[u.t]
                         and not ARTILLERY_TYPES[u.t]
                         and not isOfficerAssigned(u.id)
                         and (u.idle or u.attacking == false) then
@@ -5842,6 +7262,9 @@ end
                 end
                 for _, b in ipairs(buildings) do
                     if b.oh and b.oh ~= aiHouse
+                        and not allied(aiHouse, b.oh)
+                        and not util.is_neutral_house(b.oh)
+                        and not (type(b.t) == "string" and b.t:sub(1, 2) == "CA")
                         and raidTargetValue(b) > 0 and b.hasPos
                         and dist2(b.x, b.y, bx, by)
                             <= P.raidRange * P.raidRange then
@@ -5863,6 +7286,7 @@ end
         -- (that IS the distraction). Claims RAID (family tier).
         if rst == "rusher" and c4RawDifficulty(aiHouse) == "hard"
             and raidState[aiHouse]
+            and raidState[aiHouse].targetId ~= nil
             and frame - (feintState[aiHouse] or -900) >= 900 then
             -- Audience: nearest player combat to the player's own base
             -- centroid (their troops = the attention to fix in place).
@@ -5878,7 +7302,7 @@ end
                 for _, u in ipairs(units) do
                     if u.oh == humanPlayer and u.hasPos
                         and (u.k == "unit" or u.k == "infantry")
-                        and not HARVESTER_TYPES[u.t]
+                        and not HARVESTER_TYPES[u.t] and not SmartAI._NAVAL_TYPES[u.t]
                         and not MCV_TYPES[u.t]
                         and not util.CIVIL_TYPES[u.t] then
                         local d2 = dist2(u.x, u.y, px, py)
@@ -5891,7 +7315,7 @@ end
                     local feinter, feintCost, feintId
                     for _, u in ipairs(units) do
                         if u.oh == aiHouse and u.k == "unit" and u.hasPos
-                            and not HARVESTER_TYPES[u.t]
+                            and not HARVESTER_TYPES[u.t] and not SmartAI._NAVAL_TYPES[u.t]
                             and not MCV_TYPES[u.t]
                             and not ARTILLERY_TYPES[u.t]
                             -- VALOR: the feinter is expected to die — never
@@ -5935,7 +7359,7 @@ end
         end
         ::next_raid::
     end
-    end -- P.raid
+    end -- per-house raid gate
 
     -- RETARGET OFFICER (M3 fight-smarter, P.raid family): engaged AI
     -- combat redirected onto better targets WITHOUT moving anyone.
@@ -5948,7 +7372,7 @@ end
     -- infantry-grade: any real value takes it. Transition-only +
     -- per-unit cooldown; dlog only (battles are frequent, HUD would
     -- spam — the focus fire itself is the visible proof).
-    if P.raid then
+    do -- per-house retarget gate inside
     for _, aiHouse in ipairs(aiHouses) do
         local P = paramsFor(aiHouse) -- per-house preset (Beta M1)
         if not P.raid or surrendered[aiHouse] then goto next_retarget end
@@ -5957,7 +7381,7 @@ end
                 and (e.k == "unit" or e.k == "infantry"
                     or e.k == "aircraft")
                 and e.attacking == true
-                and not HARVESTER_TYPES[e.t] and not MCV_TYPES[e.t]
+                and not HARVESTER_TYPES[e.t] and not SmartAI._NAVAL_TYPES[e.t] and not MCV_TYPES[e.t]
                 and not isOfficerAssigned(e.id) then
                 local mem = retargetState[e.id]
                 if mem and frame - (mem.orderedFrame or 0) < RETARGET_EVERY then
@@ -5994,7 +7418,9 @@ end
                             if u.oh and u.oh ~= aiHouse
                                 and not allied(aiHouse, u.oh)
                                 and not util.is_neutral_house(u.oh)
-                                and not util.CIVIL_TYPES[u.t] and u.hasPos
+                                and not util.CIVIL_TYPES[u.t]
+                                and not typeIn(SmartAI._NAVAL_TYPES, u.t)
+                                and u.hasPos
                                 and (u.k == "unit" or u.k == "infantry"
                                     or u.k == "aircraft") then
                                 local d2 = dist2(e.x, e.y, u.x, u.y)
@@ -6052,7 +7478,7 @@ end
         end
         ::next_retarget::
     end
-    end -- P.raid retarget
+    end -- per-house retarget gate
 
     -- MoveTo readback pass (overwrite measurement): verdicts tracked
     -- orders, then emits the census line with the commandable-pool
@@ -6065,7 +7491,7 @@ end
         for _, aiHouse in ipairs(aiHouses) do
             for _, e in ipairs(units) do
                 if e.oh == aiHouse and e.k == "unit" and e.hasPos
-                    and not HARVESTER_TYPES[e.t]
+                    and not HARVESTER_TYPES[e.t] and not SmartAI._NAVAL_TYPES[e.t]
                     and not MCV_TYPES[e.t]
                     and not ARTILLERY_TYPES[e.t] then
                     if e.idle then
@@ -6364,6 +7790,25 @@ end
             raidGroups[h] = nil
         end
     end
+end
+
+-- Test-only inspector (harnesses only): read-only access to internal
+-- tables/functions used by the basic regression suite. Never mutate.
+function SmartAI.TestInspect()
+    return {
+        params = params, paramsFor = paramsFor, presets = PRESETS,
+        c4diagScan = c4diagScan, c4diagLine = c4diagLine,
+        ndHeavy = SmartAI._ND_HEAVY, ndMil = SmartAI._ND_MIL,
+        raidRefinery = RAID_REFINERY, raidPower = RAID_POWER,
+        raidTech = RAID_TECH, buildPlan = SmartAI._BUILD_PLAN,
+        defenseTypes = DEFENSE_TYPES,
+        navalTypes = SmartAI._NAVAL_TYPES,
+        swTypes = SmartAI._SW_TYPES,
+        garrisonTypes = SmartAI._GARRISON_TYPES,
+        earlyWarning = SmartAI.EarlyWarning,
+        isCoreBaseBuilding = SmartAI.isCoreBaseBuilding,
+        garrisonHeld = SmartAI._garrisonHeld,
+    }
 end
 
 return SmartAI
