@@ -19,12 +19,17 @@ end
 package.preload["framework.force_group"] = function()
     return {
         newGroup = function()
-            return {
-                add_member_by_id = function() end,
-                reset = function() end,
-                has = function() return false end,
-                tracker = {},
+            local members = {}
+            local grp = {
+                add_member_by_id = function(_, id) members[id] = true end,
+                reset = function() members = {} end,
+                has = function(_, id) return members[id] == true end,
+                ids = function() local o = {}; for id in pairs(members) do o[#o + 1] = id end; return o end,
+                remove_member = function(_, id) members[id] = nil end,
+                tracker = { update = function() end },
+                tactical = { reassess = function() return { changed = false, metrics = {} } end },
             }
+            return grp
         end,
     }
 end
@@ -553,6 +558,40 @@ end
 do
     -- Just ensure luac already passed; runtime smoke
     check("SW_FIRE_SKIP smoke", true)
+end
+
+-- ===========================================================================
+-- 14. AttackDirector echelon draft (v0.5.0 regression: prio nil crash)
+-- ===========================================================================
+do
+    resetWorld()
+    SmartAI.DIFFICULTY = "auto"
+    human = addHouse(makeHouse("Human", "normal", true))
+    local aiH = addHouse(makeHouse("AtkAI", "normal", false))
+    local enemyH = addHouse(makeHouse("Enemy", "normal", true))
+    addBuilding({ id = 10, type = "NACNST", owner = aiH, x = 50, y = 50 })
+    addBuilding({ id = 11, type = "NAHAND", owner = enemyH, x = 90, y = 50 })
+    -- One enemy combat unit near its centroid so defValue > 0 (the
+    -- draft loop breaks at sentValue >= def*1.25; def=0 drafts nobody).
+    addUnit({ id = 300, type = "HTNK", owner = enemyH, x = 88, y = 50,
+        cost = 900, idle = true })
+    local sent = {}
+    for i = 1, 16 do
+        local u = addUnit({ id = 200 + i, type = "HTNK", owner = aiH,
+            x = 52, y = 50 + (i % 3), cost = 900, idle = true })
+        sent[#sent + 1] = u
+    end
+    logs = {}
+    -- Evaluation cadence 1800 + gather tick 300: two op ticks to launch.
+    local ok1, e1 = pcall(SmartAI.Update, 1800)
+    local ok2, e2 = pcall(SmartAI.Update, 2100)
+    check("ATK launch tick no error (prio scope)", ok1 and ok2,
+        tostring(e2 or e1))
+    local echLogged = false
+    for _, l in ipairs(logs) do
+        if l:find("[ATK_ECHELON]", 1, true) then echLogged = true end
+    end
+    check("ATK_ECHELON drafted at launch", echLogged)
 end
 
 print = realPrint

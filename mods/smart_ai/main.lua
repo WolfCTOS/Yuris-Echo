@@ -3269,8 +3269,13 @@ local function attackDirectorTick(frame, aiHouses, units, buildings, pendingBrea
                                         echVal = echVal + (e.cost or 0)
                                     end
                                 end
+                                -- prio lives in the launch-eval scope; the
+                                -- echelon draft runs in the op-progression
+                                -- scope, so resolve dominant/prio here.
+                                local domE = op.dominant or "armor"
+                                local prioE = ATK_PRIORITY[domE] or ATK_PRIORITY.armor
                                 table.sort(ech, function(a, b)
-                                    local ra, rb = atkRank(prio, a), atkRank(prio, b)
+                                    local ra, rb = atkRank(prioE, a), atkRank(prioE, b)
                                     if ra ~= rb then return ra < rb end
                                     if (a.cost or 0) ~= (b.cost or 0) then
                                         return (a.cost or 0) > (b.cost or 0)
@@ -3494,7 +3499,8 @@ local function attackDirectorTick(frame, aiHouses, units, buildings, pendingBrea
                             end
                             st.op = { phase = "gather", frame = frame,
                                 members = members, sx = sx, sy = sy,
-                                sentValue = sentValue, memberCost = memberCost }
+                                sentValue = sentValue, memberCost = memberCost,
+                                dominant = dominant }
                             atkHold(st.op)
                             st.lastLaunch = frame
                             dlog("ATK_GATHER", frame, string.format(
@@ -6655,10 +6661,15 @@ function SmartAI.Update(frame)
                         -- officer-held units; arbiter-owned claim only.
                         local best, bestD2 = nil, nil
                         for _, u in ipairs(units) do
+                            -- Vehicles only: infantry (E2/SHK/ENGINEER)
+                            -- and ships (SQD/HYD) sent at tanks are free
+                            -- kills, live-confirmed 2026-12-20. A ground
+                            -- shooter also cannot be chased by a ship.
                             if u.oh == aiHouse and u.hasPos
-                                and (u.k == "unit" or u.k == "infantry")
+                                and u.k == "unit"
                                 and not HARVESTER_TYPES[u.t]
                                 and not MCV_TYPES[u.t]
+                                and not typeIn(SmartAI._NAVAL_TYPES, u.t)
                                 and not isOfficerAssigned(u.id)
                                 and (u.idle or u.attacking == false) then
                                 local d2 = dist2(e.x, e.y, u.x, u.y)
