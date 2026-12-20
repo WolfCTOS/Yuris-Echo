@@ -1,4 +1,4 @@
--- Version- Alpha 0.4.0
+-- Version- Alpha 0.5.0
 --
 -- MODULE MAP (Alpha 0.3.0):
 --   * BuildDirector      - base construction decisions (AI.QueueBuilding;
@@ -431,9 +431,10 @@ local ESCORT_COMBAT_EVERY = 150 -- per-guard intercept cooldown (frames)
 local V3_KITE_R = 12            -- threat this close -> the V3 itself retreats
 local V3_KITE_EVERY = 300       -- V3 kite cooldown (frames)
 local V3_KITE_DIST = 8          -- kite step in cells
-local GARRISON_N = 3
+local GARRISON_N = 1 -- v0.5.0: was 3; garrison ate the whole order budget live (211/218 orders in the 2026-12-20 match) while PointDefense/Rally starved
 local GARRISON_RADIUS = 12
-local GARRISON_EVERY = 600
+local GARRISON_EVERY = 1800 -- v0.5.0: was 600; a bunker's screen is a set-and-forget posture, not a per-10s churn source
+SmartAI.GARRISON_MAX_HOUSE_BUNKERS = 3 -- v0.5.0: cap structures SmartAI actively fills per house (the rest hold whoever already sits there); on SmartAI (200-local cap)
 -- Within 2 cells of the ordered cell = holding (no re-issue, no slot).
 local GARRISON_REACHED_R2 = 4
 
@@ -680,6 +681,15 @@ local grudge = {}
 local econSeen = {}
 -- Retaliate prev-tick store: combatSeen[unitId] = { hp, retalFrame }.
 local combatSeen = {}
+-- BUILDING_HIT (v0.5.0, plans.md P0/P1 - the direct-hit reflex): own
+-- buildings take fire -> the nearest free local combat unit attacks the
+-- shooter. Prev-tick HP store for ALL own buildings (not just economy
+-- assets like econSeen): buildingHpSeen[aiHouse][id] = {hp, x, y, hitFrame}.
+-- On SmartAI, not locals: the main chunk is at Lua's 200-local limit
+-- (adding file-scope locals breaks compilation -- see _NAVAL_TYPES note).
+SmartAI._buildingHpSeen = {}
+SmartAI.BUILDING_HIT_EVERY = 900 -- per-building response cooldown (frames)
+SmartAI.BUILDING_HIT_R = 15 -- responder search radius around the victim
 -- Bomber-focus cooldowns: focusState[unitId] = { orderedFrame }.
 local focusState = {}
 -- NOTE: these MUST stay above officerReset: Lua binds upvalues lexically,
@@ -963,6 +973,7 @@ local function officerReset()
     feintState = {}
     grudge = {}
     econSeen = {}
+    SmartAI._buildingHpSeen = {}
     dEff = {}
     dEffStats = { w = 0, l = 0, pulls = 0, denied = 0, draw = 0, recovery = 0 }
     combatSeen = {}
@@ -2485,6 +2496,9 @@ local pdState = {}   -- house -> { last, lastType, unitCounts }
 local PD_ENABLED = true
 local PD_DECIDE_EVERY = 300   -- one production decision per house/10s
 local PD_MAX_PER_TYPE = 12    -- don't spam more than N of any one unit type
+-- v0.5.0: ceiling under the enemy-mass goal (replace, not scale, the old
+-- cap on that path only). On SmartAI: main chunk is at the 200-local cap.
+SmartAI.PD_MASS_PER_TYPE = 20
 
 -- Role plan. "want" counts all candidate types together. IDs are rulesmd
 -- IDs (IFV is "FV", Rhino is "HTNK"). "want" sits above the lobby starting
@@ -2499,6 +2513,19 @@ local UNIT_PLAN = {
     { role = "t3",        want = 3, types = { "APOC", "BFRT", "MGTK", "SREF", "ULASHER" } },
     { role = "harasser",  want = 4, types = { "FV" } },
 }
+
+-- v0.5.0 MASS GOAL: the fixed wants above cap the army near ~9k value
+-- (live 2026-12-20: 502k idle credits, poolVal 200 vs def 21400 in the
+-- final siege). Below the enemy's total combat value PD keeps building
+-- tanks/T3 instead of going idle; at/above it the plan rows apply.
+-- Types stay retail-plan lists: buildable-gating keeps houses from
+-- queueing types their rules do not allow. On SmartAI (200-local cap).
+SmartAI.PD_MASS_PLAN = {
+    { role = "mass_tank", want = 18, types = { "MTNK", "HTNK", "YTNK", "LTNK" } },
+    { role = "mass_t3",   want = 6,  types = { "APOC", "BFRT", "MGTK", "SREF", "ULASHER" } },
+    { role = "mass_aa",   want = 4,  types = { "HTK", "FV", "YTNK" } },
+}
+SmartAI.PD_MASS_MARGIN = 1.25 -- own combat value must reach enemy x this
 
 -- Infantry/aircraft plans (rulesmd IDs verified): the vanilla decisions
 -- are hooked off, so without these the AI would field no infantry/aircraft.
@@ -2720,7 +2747,30 @@ local function productionDirectorTick(frame, aiHouses, units, buildings)
                     for _, id in ipairs(list) do buildable[id] = true end
                 end
 
-                local pick, role = pdPick(UNIT_PLAN, counts, buildable, PD_MAX_PER_TYPE)
+                -- v0.5.0: enemy-mass goal first (see PD_MASS_PLAN); fall
+                -- back to the fixed plan when the goal is met or when no
+                -- mass pick is buildable.
+                local ownValPD, enemyValPD = 0, 0
+                for _, e in ipairs(units) do
+                    if e.oh == h and e.k == "unit" then
+                        ownValPD = ownValPD + (e.cost or 0)
+                    elseif e.oh and e.oh ~= h and e.k == "unit"
+                        and not util.is_neutral_house(e.oh) then
+                        local okA, al = pcall(e.oh.IsAlliedWith, e.oh, h)
+                        if not (okA and al == true) then
+                            enemyValPD = enemyValPD + (e.cost or 0)
+                        end
+                    end
+                end
+                local pick, role = nil, nil
+                if ownValPD < enemyValPD * SmartAI.PD_MASS_MARGIN then
+                    pick, role = pdPick(SmartAI.PD_MASS_PLAN, counts, buildable,
+                        SmartAI.PD_MASS_PER_TYPE)
+                end
+                if not pick then
+                    pick, role = pdPick(UNIT_PLAN, counts, buildable,
+                        PD_MAX_PER_TYPE)
+                end
                 if pick then
                     local okQ, queued = pcall(AI.BeginUnitProduction, h, pick)
                     if okQ and queued == true then
@@ -2963,6 +3013,13 @@ local ATK_DEF_R2 = 900        -- 30 cells around enemy centroid
 local ATK_GATHER_R2 = 144     -- 12 cells around staging point
 local ATK_GATHER_TIMEOUT = 2400
 local ATK_OP_TIMEOUT = 5400
+-- v0.5.0 PUNCH: launch on readiness (90% gathered), abort when half the
+-- committed value is lost without a kill; a second echelon follows the
+-- first when it breaks through. Was: 67% + timeout launch (live 0-2/14
+-- gathered) and fight-to-death with no abort.
+SmartAI.ATK_PUNCH_READY_FRAC = 0.90
+SmartAI.ATK_ABORT_LOSS_FRAC = 0.50
+SmartAI.ATK_ECHELON_MAX = 8
 
 -- Counter-composition priorities per dominant enemy class (lower wins;
 -- unlisted types rank last, then by cost). FRACTION of enemy value in
@@ -3057,6 +3114,23 @@ end
 
 local function atkRelease(op)
     for _, id in ipairs(op.members) do attackHeld[id] = nil end
+    if op.echelon then
+        for _, id in ipairs(op.echelon) do attackHeld[id] = nil end
+    end
+end
+
+-- v0.5.0: commit accounting for the abort rule + echelon draft.
+-- sentValue is frozen at gather time; alive value is recomputed from
+-- the snapshot members that are still standing.
+SmartAI.atkAliveValue = function(op, byId)
+    local v = 0
+    for _, id in ipairs(op.members) do
+        local e = byId[id]
+        if e and op.memberCost and op.memberCost[id] then
+            v = v + op.memberCost[id]
+        end
+    end
+    return v
 end
 
 -- Staging point must be a cell units can actually path to: nudge off
@@ -3134,7 +3208,8 @@ local function attackDirectorTick(frame, aiHouses, units, buildings, pendingBrea
                             gathered = gathered + 1
                         end
                     end
-                    local readyToGo = gathered >= math.max(1, math.floor(#op.members * 0.67))
+                    local readyToGo = gathered >= math.max(1,
+                            math.floor(#op.members * SmartAI.ATK_PUNCH_READY_FRAC))
                         or frame - op.frame >= ATK_GATHER_TIMEOUT
                     if not readyToGo then
                         -- Re-issue every tick: any layer that overrode a
@@ -3168,15 +3243,107 @@ local function attackDirectorTick(frame, aiHouses, units, buildings, pendingBrea
                                 local e = byId[id]
                                 if e and orderAttack(e, tgt.u) then sent = sent + 1 end
                             end
+                            op.targetId, op.targetType = tgt.id, tgt.t
                             op.phase = "attack"
+                            op.kills = 0
                             dlog("ATK_LAUNCH", frame, string.format(
                                 "house=%s target=%s at=%d,%d sent=%d/%d gathered=%d/%d",
                                 tostring(h:GetName()), tgt.t, tgt.x, tgt.y,
                                 sent, #op.members, gathered, #op.members))
+                            -- v0.5.0 second echelon: draft the next-best
+                            -- free pool units (same pool rules as the
+                            -- main draft) to follow the breakthrough.
+                            -- Held under attackHeld so no layer re-tasks
+                            -- them; launched from staging on first kill.
+                            if not op.echelon then
+                                local ech, echVal = {}, 0
+                                for _, e in ipairs(units) do
+                                    if e.oh == h and e.hasPos
+                                        and (e.k == "unit" or e.k == "infantry")
+                                        and not HARVESTER_TYPES[e.t]
+                                        and not MCV_TYPES[e.t]
+                                        and not attackHeld[e.id]
+                                        and not atkHardHeld(e.id)
+                                        and (e.idle or e.attacking == false) then
+                                        ech[#ech + 1] = e
+                                        echVal = echVal + (e.cost or 0)
+                                    end
+                                end
+                                table.sort(ech, function(a, b)
+                                    local ra, rb = atkRank(prio, a), atkRank(prio, b)
+                                    if ra ~= rb then return ra < rb end
+                                    if (a.cost or 0) ~= (b.cost or 0) then
+                                        return (a.cost or 0) > (b.cost or 0)
+                                    end
+                                    return a.id < b.id
+                                end)
+                                op.echelon = {}
+                                for i = 1, math.min(SmartAI.ATK_ECHELON_MAX, #ech) do
+                                    local eid = ech[i].id
+                                    op.echelon[#op.echelon + 1] = eid
+                                    attackHeld[eid] = true
+                                    guardState[eid] = nil
+                                    defenseState[eid] = nil
+                                end
+                                if #op.echelon > 0 then
+                                    dlog("ATK_ECHELON", frame, string.format(
+                                        "house=%s echelon=%d/%d poolVal=%d",
+                                        tostring(h:GetName()), #op.echelon,
+                                        #ech, echVal))
+                                end
+                            end
                         end
                     end
                 end
-                if st.op and st.op.phase == "attack"
+                -- v0.5.0 ABORT: half the committed value lost and the
+                -- target still stands (no kill recorded) -> survivors
+                -- fall back to staging, echelon stands down. A kill
+                -- (target building gone from the snapshot) counts as
+                -- breakthrough and disables the abort for this op.
+                if st.op and op.phase == "attack" and op.sentValue and op.sentValue > 0 then
+                    local aliveV = SmartAI.atkAliveValue(op, byId)
+                    local tgtGone = op.targetId ~= nil and byId[op.targetId] == nil
+                    if tgtGone then op.kills = (op.kills or 0) + 1 end
+                    if not tgtGone and aliveV < op.sentValue * SmartAI.ATK_ABORT_LOSS_FRAC then
+                        for _, id in ipairs(op.members) do
+                            local e = byId[id]
+                            if e then orderMoveTracked(e, op.sx, op.sy, "ATK_ABORT", frame) end
+                        end
+                        dlog("ATK_ABORT", frame, string.format(
+                            "house=%s value=%d/%d target=%s reason=losses",
+                            tostring(h:GetName()), aliveV, op.sentValue,
+                            tostring(op.targetType)))
+                        atkRelease(op)
+                        st.op = nil
+                    elseif tgtGone and op.echelon and #op.echelon > 0 then
+                        -- Breakthrough: send the second echelon at the
+                        -- same (now-dead) target's replacement frontline.
+                        local ntgt, ntD2 = nil, nil
+                        for _, b in ipairs(buildings) do
+                            if atkIsEnemy(h, b) then
+                                local d = dist2(op.sx, op.sy, b.x, b.y)
+                                if not ntgt or d < ntD2
+                                    or (d == ntD2 and (b.cost or 0) > (ntgt.cost or 0)) then
+                                    ntgt, ntD2 = b, d
+                                end
+                            end
+                        end
+                        if ntgt then
+                            local sentE = 0
+                            for _, eid in ipairs(op.echelon) do
+                                local e = byId[eid]
+                                if e and orderAttack(e, ntgt.u) then sentE = sentE + 1 end
+                            end
+                            dlog("ATK_ECHELON_LAUNCH", frame, string.format(
+                                "house=%s target=%s sent=%d/%d",
+                                tostring(h:GetName()), tostring(ntgt.t),
+                                sentE, #op.echelon))
+                            op.targetId, op.targetType = ntgt.id, ntgt.t
+                        end
+                        op.echelon = {}
+                    end
+                end
+                if st.op and op.phase == "attack"
                     and (#op.members < 2 or frame - op.frame >= ATK_OP_TIMEOUT) then
                     atkRelease(op)
                     st.op = nil
@@ -3320,8 +3487,14 @@ local function attackDirectorTick(frame, aiHouses, units, buildings, pendingBrea
                                     sent = sent + 1
                                 end
                             end
+                            local memberCost = {}
+                            for _, id in ipairs(members) do
+                                local e = byId[id]
+                                memberCost[id] = e and (e.cost or 0) or 0
+                            end
                             st.op = { phase = "gather", frame = frame,
-                                members = members, sx = sx, sy = sy }
+                                members = members, sx = sx, sy = sy,
+                                sentValue = sentValue, memberCost = memberCost }
                             atkHold(st.op)
                             st.lastLaunch = frame
                             dlog("ATK_GATHER", frame, string.format(
@@ -5836,8 +6009,14 @@ function SmartAI.Update(frame)
             return true
         end
         -- COMMANDER: garrison for own defenses (base business; EXPERIMENTAL).
+        -- v0.5.0 cap: only the first GARRISON_MAX_HOUSE_BUNKERS structures
+        -- (nearest-sorted order of ownBlds) get actively filled; the rest
+        -- keep whoever already sits there via the dedup cleanup above.
+        local garrisonBudget = SmartAI.GARRISON_MAX_HOUSE_BUNKERS
         for _, e in ipairs(ownBlds) do
-            if typeIn(SmartAI._GARRISON_TYPES, e.t) then
+            if typeIn(SmartAI._GARRISON_TYPES, e.t)
+                and garrisonBudget > 0 then
+                garrisonBudget = garrisonBudget - 1
                 defids[e.id] = true
                 local gs = garrisonState[e.id]
                 if e.hasPos and (not gs or frame - gs.orderedFrame >= GARRISON_EVERY) then
@@ -6425,6 +6604,92 @@ function SmartAI.Update(frame)
         ::next_shepherd::
     end
     end -- per-house shepherd gate
+
+    -- BUILDING_HIT (v0.5.0): direct-hit reflex (plans.md P0/P1). Any
+    -- own building losing HP to enemy fire -> the nearest free local
+    -- combat unit attacks the attributed shooter, once per cooldown
+    -- window per building. Runs REGARDLESS of P.raid (the belief block
+    -- below is raid-gated; a base under artillery fire cannot wait for
+    -- the raid preset). Attribution = nearest hostile combat unit
+    -- within reach of the victim, same reach as the grudge rule; no
+    -- culprit -> no order (own splash near a building stays silent).
+    do -- per-house building-hit gate inside
+    for _, aiHouse in ipairs(aiHouses) do
+        local P = paramsFor(aiHouse)
+        if not P.defense then goto next_hit end
+        if surrendered[aiHouse] then goto next_hit end
+        local aiName = aiHouse:GetName()
+        local storeH = SmartAI._buildingHpSeen[aiHouse]
+        if not storeH then storeH = {}; SmartAI._buildingHpSeen[aiHouse] = storeH end
+        local nowHit = {}
+        for _, e in ipairs(buildings) do
+            if e.oh == aiHouse and e.hasPos and e.hp ~= nil then
+                nowHit[e.id] = true
+                local prev = storeH[e.id]
+                if prev and prev.hp ~= nil and e.hp < prev.hp
+                    and frame - (prev.hitFrame or 0) >= SmartAI.BUILDING_HIT_EVERY then
+                    -- Attribute to the nearest hostile combat unit in reach.
+                    local culpritU, culpritD2 = nil, nil
+                    for _, u in ipairs(units) do
+                        if u.oh and u.oh ~= aiHouse
+                            and not allied(aiHouse, u.oh)
+                            and not util.is_neutral_house(u.oh)
+                            and not util.CIVIL_TYPES[u.t]
+                            and DEFENSE_KINDS[u.k] and u.hasPos then
+                            local d2 = dist2(e.x, e.y, u.x, u.y)
+                            if d2 <= GRUDGE_ATTRIB_R * GRUDGE_ATTRIB_R
+                                and (not culpritD2 or d2 < culpritD2) then
+                                culpritU, culpritD2 = u, d2
+                            end
+                        end
+                    end
+                    if culpritU then
+                        prev.hitFrame = frame
+                        dlog("BUILDING_HIT", frame, string.format(
+                            "house=%s victim=%s type=%s hp=%s->%s culprit=%s#%s",
+                            tostring(aiName), tostring(e.id), tostring(e.t),
+                            tostring(prev.hp), tostring(e.hp),
+                            tostring(culpritU.t), tostring(culpritU.id)))
+                        -- Local response: nearest free own combat unit
+                        -- within BUILDING_HIT_R; never yank fighting or
+                        -- officer-held units; arbiter-owned claim only.
+                        local best, bestD2 = nil, nil
+                        for _, u in ipairs(units) do
+                            if u.oh == aiHouse and u.hasPos
+                                and (u.k == "unit" or u.k == "infantry")
+                                and not HARVESTER_TYPES[u.t]
+                                and not MCV_TYPES[u.t]
+                                and not isOfficerAssigned(u.id)
+                                and (u.idle or u.attacking == false) then
+                                local d2 = dist2(e.x, e.y, u.x, u.y)
+                                if d2 <= SmartAI.BUILDING_HIT_R * SmartAI.BUILDING_HIT_R
+                                    and (not bestD2 or d2 < bestD2
+                                        or (d2 == bestD2 and best and u.id < best.id)) then
+                                    best, bestD2 = u, d2
+                                end
+                            end
+                        end
+                        if best and tryClaim(best.id, "BUILDING_HIT") then
+                            diagOrder(frame, "BUILDING_HIT", best, "Attack",
+                                string.format("culprit=%s#%s victim=%s",
+                                    tostring(culpritU.t), tostring(culpritU.id),
+                                    tostring(e.id)))
+                            orderAttack(best, culpritU.u)
+                        end
+                    end
+                end
+                storeH[e.id] = {
+                    hp = e.hp, x = e.x, y = e.y,
+                    hitFrame = (prev and prev.hitFrame) or -SmartAI.BUILDING_HIT_EVERY,
+                }
+            end
+        end
+        for id in pairs(storeH) do
+            if not nowHit[id] then storeH[id] = nil end
+        end
+        ::next_hit::
+    end
+    end -- per-house building-hit gate
 
     -- M2-C1 BELIEF UPDATE (grudge slice): HP drops and kills of own
     -- economy with an enemy near are attributed to the nearest hostile
