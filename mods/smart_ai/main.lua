@@ -330,17 +330,18 @@ local BUILD_PLAN = {
     { role = "war",      want = 1, types = { "NAWEAP", "GAWEAP", "YAWEAP" } },
     { role = "refinery", want = 2, types = { "NAREFN", "GAREFN", "YAREFN", "SMIN" } },
     { role = "power",    want = 2, types = BUILD_POWER_TYPES },
-    { role = "barracks", want = 2, types = { "NAHAND", "GAPILE", "YABRCK" } },
     { role = "radar",    want = 1, types = { "NARADR", "GAAIRC", "NAPSIS" } },
     { role = "war",      want = 2, types = { "NAWEAP", "GAWEAP", "YAWEAP" } },
     { role = "refinery", want = 3, types = { "NAREFN", "GAREFN", "YAREFN", "SMIN" } },
-    { role = "power",    want = 3, types = BUILD_POWER_TYPES },
     { role = "tech",     want = 1, types = { "NATECH", "GATECH", "YATECH" } },
+    { role = "power",    want = 3, types = BUILD_POWER_TYPES },
     { role = "war",      want = 3, types = { "NAWEAP", "GAWEAP", "YAWEAP" } },
+    { role = "barracks", want = 2, types = { "NAHAND", "GAPILE", "YABRCK" } },
     { role = "refinery", want = 4, types = { "NAREFN", "GAREFN", "YAREFN", "SMIN" } },
+    { role = "airfield", want = 1, types = { "GAAIRC", "AMRADR" } },
     { role = "power",    want = 4, types = BUILD_POWER_TYPES },
-    { role = "superweapon", want = 1, types = BUILD_SW_TYPES },
     { role = "defense",  want = 2, types = { "NALASR", "GAPILL", "YAGGUN", "NASAM", "NAFLAK" } },
+    { role = "superweapon", want = 1, types = BUILD_SW_TYPES },
     { role = "superweapon", want = 2, types = BUILD_SW_TYPES },
     { role = "power",    want = 6, types = BUILD_POWER_TYPES },
     { role = "defense",  want = 6, types = { "NALASR", "GAPILL", "YAGGUN", "NASAM", "NAFLAK", "TESLA", "ATESLA", "GTGCAN" } },
@@ -460,8 +461,29 @@ local function buildDirectorTick(frame, aiHouses, units, buildings)
 
             if frame - st.last >= BUILD_DECIDE_EVERY then
                 local prog
-                pcall(function() prog = AI.GetConstructionProgress(h) end)
+                -- Prefer building-specific progress if exposed; fallback to GetConstructionProgress.
+                local got = false
+                if type(AI.GetBuildingConstructionProgress) == "function" then
+                    local okP, p2 = pcall(AI.GetBuildingConstructionProgress, h)
+                    if okP and type(p2) == "table" then prog = p2; got = true end
+                end
+                if not got then pcall(function() prog = AI.GetConstructionProgress(h) end) end
+                local progType = (type(prog)=="table" and prog.type) or nil
                 local busy = prog and prog.busy == true
+                -- Guard: some LuaAPI builds report unit/infantry factory as "busy" here.
+                -- BuildDirector must only block on BUILDING queue.
+                if busy and type(progType) == "string" then
+                    local pt = progType
+                    if (not pt:match("^(GA|NA|YA|CA|FA|AM|BR|RU)")) and (HARVESTER_TYPES[pt] or MCV_TYPES[pt] or pt=="E1" or pt=="E2" or pt=="FLAKT" or pt=="SHK" or pt=="IVAN" or pt=="CONS" or pt=="INIT" or pt=="ENGINEER" or pt=="SENGINEER" or pt=="YENGINEER") then
+                        busy = false
+                    end
+                    -- also if it is a known vehicle/infantry type name, ignore
+                    if busy then
+                        local knownVehicle = {HARV=true,CMIN=true,SMIN=true,HTK=true,HTNK=true,MTNK=true,LTNK=true,YTNK=true,FV=true,V3=true,APOC=true,BFRT=true,SREF=true,MIND=true,ZEP=true,SCHP=true,DTRUCK=true,TTNK=true,AM1=true,AM2=true,CLG1=true,CLG2=true,ULASHER=true,HUMVEE=true,SMCV=true,AMCV=true,PCV=true}
+                        local knownInf = {E1=true,E2=true,FLAKT=true,SHK=true,IVAN=true,CONS=true,INIT=true,ENGINEER=true,SENGINEER=true,YENGINEER=true,GGI=true,DESO=true,TANY=true,BORIS=true,YURI=true,YURIPR=true,LUNR=true}
+                        if knownVehicle[pt] or knownInf[pt] then busy = false end
+                    end
+                end
                 if not busy then
                     local counts = {}
                     for _, e in ipairs(buildings) do
@@ -851,85 +873,102 @@ local function pdPickRoundRobin(list, counts, buildable, caps, rrKey, st)
     return nil
 end
 
-local function pickVehicle(counts, buildable, st, hasLabOrT3)
-    -- 1) Harvesters floor
+local function pickVehicle(counts, buildable, st, hasLab, hasRadar, refCount)
+    refCount = refCount or 1
     local harvN = (counts.HARV or 0) + (counts.CMIN or 0) + (counts.SMIN or 0)
-    if harvN < 6 then
-        local t = pdPickRoundRobin({"HARV","CMIN","SMIN"}, counts, buildable, {HARV=6,CMIN=6,SMIN=2}, "harv", st)
-        if t then return t, "harvester" end
-    end
-
-    -- 2) Early baseline tanks / AA / raiders before full T3 mix
+    local targetHarv = math.min(6, math.max(2, refCount * 2))
     local tankN = pdCount(counts, {"HTNK","MTNK","LTNK","YTNK","TTNK","APOC","BFRT","AM1","AM2","CLG1","CLG2","ULASHER"})
     local aaN = pdCount(counts, {"HTK","FV","YTNK"})
-    local raiderN = pdCount(counts, {"FV","HUMVEE","LTNK","ULASHER","MTNK"})
+    local raiderN = pdCount(counts, {"FV","HUMVEE","LTNK","ULASHER","MTNK","HTNK"})
     local artyN = pdCount(counts, {"V3","SREF","MIND","SCHP"})
-    local bfrtN = counts.BFRT or 0
     local zepN = counts.ZEP or 0
     local schpN = counts.SCHP or 0
 
-    if aaN < 3 then
-        local t = pdPickRoundRobin({"HTK","FV","YTNK"}, counts, buildable, {HTK=6,FV=6,YTNK=6}, "aa", st)
-        if t then return t, "aa" end
+    st.combatSinceHarv = st.combatSinceHarv or 99
+
+    -- Harvester: tied to refinery count, never block army.
+    local needHarv = harvN < targetHarv
+    local harvAllowed = needHarv and (harvN < 2 or st.combatSinceHarv >= 2)
+    if harvAllowed then
+        local t = pdPickRoundRobin({"HARV","CMIN","SMIN"}, counts, buildable, {HARV=6,CMIN=6,SMIN=2}, "harv", st)
+        if t then st.combatSinceHarv = 0; return t, "harv" end
     end
 
-    if not hasLabOrT3 then
-        if tankN < 10 then
-            local t = pdPickRoundRobin({"HTNK","MTNK","LTNK","YTNK","TTNK"}, counts, buildable, nil, "early_tank", st)
-            if t then return t, "tank" end
-        end
-        local t = pdPickRoundRobin({"FV","LTNK","HUMVEE","HTNK","MTNK","YTNK"}, counts, buildable, nil, "early_mix", st)
-        if t then return t, "early_mix" end
-        return nil, nil
+    local caps = { BFRT=2, ZEP=3, SCHP=3, DTRUCK=2, HTK=4, FV=4 }
+    -- Soft AA: max 2 early, then ~1 per 4-5 tanks.
+    local aaWant = 1
+    if tankN >= 4 then aaWant = 2 end
+    if tankN >= 10 then aaWant = 3 end
+    if tankN >= 15 then aaWant = 4 end
+    if aaN < aaWant then
+        local t = pdPickRoundRobin({"HTK","FV","YTNK"}, counts, buildable, caps, "aa", st)
+        if t then st.combatSinceHarv = st.combatSinceHarv + 1; return t, "aa" end
     end
 
-    -- 3) Late/T3 mixed rotation with hard caps.
-    local caps = { BFRT=2, ZEP=3, SCHP=3, DTRUCK=2 }
-    -- Ensure minimum raiders for flank/cover
-    if raiderN < 4 then
+    -- Basic combat tank floor from first WF (no T3/Lab required).
+    local basicTanks = {"HTNK","MTNK","YTNK","LTNK","ULASHER","AM1","CLG1","TTNK"}
+    if tankN < 4 then
+        local t = pdPickRoundRobin(basicTanks, counts, buildable, caps, "tank_early", st)
+        if t then st.combatSinceHarv = st.combatSinceHarv + 1; return t, "tank" end
+    end
+
+    -- Raiders minimum for flank/cover.
+    if raiderN < 3 then
         local t = pdPickRoundRobin(VEH_RAIDER, counts, buildable, caps, "raider", st)
-        if t then return t, "raider" end
-    end
-    -- Ensure some artillery for kite/front (2-4)
-    if artyN < 2 then
-        local t = pdPickRoundRobin(VEH_ARTY, counts, buildable, caps, "arty", st)
-        if t then return t, "arty" end
-    end
-    -- Ensure AA floor
-    if aaN < 5 then
-        local t = pdPickRoundRobin({"HTK","FV","YTNK"}, counts, buildable, caps, "aa2", st)
-        if t then return t, "aa" end
+        if t then st.combatSinceHarv = st.combatSinceHarv + 1; return t, "raider" end
     end
 
-    -- Weighted role rotation by deficits / buckets.
+    -- Arty after Radar/Lab (gate as requested; V3/SCHP can be invalid before prereqs).
+    local artyAllowed = hasLab or hasRadar
+    local t3Allowed = hasLab
+    if artyAllowed and artyN < 2 then
+        local artyList = {"V3","SREF","MIND","SCHP"}
+        local t = pdPickRoundRobin(artyList, counts, buildable, caps, "arty", st)
+        if t then st.combatSinceHarv = st.combatSinceHarv + 1; return t, "arty" end
+    end
+
+    -- Mixed rotation.
     st.roleRR = (st.roleRR or 0) + 1
     local roles = {}
     local function addRole(name, weight) for i=1,weight do roles[#roles+1]=name end end
     addRole("tank", 5)
-    addRole("arty", (artyN < 4) and 3 or 1)
     addRole("raider", (raiderN < 6) and 3 or 1)
-    addRole("airwf", ((zepN+schpN) < 4) and 2 or 1)
+    if artyAllowed then addRole("arty", (artyN < 4) and 3 or 1) end
+    if t3Allowed then addRole("t3", 3) end
+    if t3Allowed then addRole("airwf", ((zepN+schpN) < 4) and 2 or 1) end
     addRole("tank", 2)
     local role = roles[((st.roleRR - 1) % #roles) + 1] or "tank"
 
     local function pickRole(r)
-        if r == "arty" then return pdPickRoundRobin(VEH_ARTY, counts, buildable, caps, "arty", st), "arty" end
-        if r == "raider" then return pdPickRoundRobin(VEH_RAIDER, counts, buildable, caps, "raider", st), "raider" end
-        if r == "airwf" then return pdPickRoundRobin(VEH_AIRWF, counts, buildable, caps, "airwf", st), "airwf" end
-        return pdPickRoundRobin(VEH_T3, counts, buildable, caps, "tank", st), "tank"
+        if r == "arty" and artyAllowed then
+            return pdPickRoundRobin({"V3","SREF","MIND","SCHP"}, counts, buildable, caps, "arty", st), "arty"
+        end
+        if r == "raider" then
+            return pdPickRoundRobin(VEH_RAIDER, counts, buildable, caps, "raider", st), "raider"
+        end
+        if r == "t3" and t3Allowed then
+            return pdPickRoundRobin({"APOC","AM2","CLG2","HTNK","TTNK","BFRT","MIND","ULASHER","SREF"}, counts, buildable, caps, "t3", st), "t3"
+        end
+        if r == "airwf" and t3Allowed then
+            return pdPickRoundRobin(VEH_AIRWF, counts, buildable, caps, "airwf", st), "airwf"
+        end
+        return pdPickRoundRobin(basicTanks, counts, buildable, caps, "tank", st), "tank"
     end
 
     local t, rr = pickRole(role)
-    if t then return t, rr end
-    -- fallback: try other roles
-    for _, r in ipairs({"tank","arty","raider","airwf"}) do
+    if t then st.combatSinceHarv = st.combatSinceHarv + 1; return t, rr end
+    for _, r in ipairs({"tank","raider","arty","t3","airwf"}) do
         t, rr = pickRole(r)
-        if t then return t, rr end
+        if t then st.combatSinceHarv = st.combatSinceHarv + 1; return t, rr end
     end
-    -- last resort: any buildable vehicle from known lists
-    for _, listName in ipairs({VEH_T3,VEH_ARTY,VEH_RAIDER,VEH_AIRWF,{"HTNK","MTNK","LTNK","YTNK","FV","HTK","HUMVEE"}}) do
+    -- last resort: any known combat vehicle (never block factory)
+    for _, listName in ipairs({basicTanks,VEH_RAIDER,{"HTK","FV","YTNK"}, {"V3","SREF","MIND","SCHP"}}) do
         local tt = pdPickRoundRobin(listName, counts, buildable, caps, "fallback", st)
-        if tt then return tt, "fallback" end
+        if tt then st.combatSinceHarv = st.combatSinceHarv + 1; return tt, "fallback" end
+    end
+    if needHarv then
+        local tt = pdPickRoundRobin({"HARV","CMIN","SMIN"}, counts, buildable, {HARV=6,CMIN=6,SMIN=2}, "harv_fallback", st)
+        if tt then st.combatSinceHarv = 0; return tt, "harv" end
     end
     return nil, nil
 end
@@ -980,17 +1019,18 @@ local function productionDirectorTick(frame, aiHouses, units, buildings)
                 end
 
                 local hasLab = false
+                local hasRadar = false
+                local refCount = 0
                 for _, b in ipairs(buildings) do
-                    if b.oh == h then local bt=b.t; if bt=="GATECH" or bt=="NATECH" or bt=="YATECH" then hasLab=true; break end end
-                end
-                local t3Ready = hasLab
-                if not t3Ready then
-                    for _, t in ipairs({"APOC","BFRT","SREF","MIND","AM1","AM2","CLG1","CLG2","TTNK","V3","ZEP","SCHP","DTRUCK"}) do
-                        if buildable[t] then t3Ready = true; break end
+                    if b.oh == h then
+                        local bt=b.t
+                        if bt=="GATECH" or bt=="NATECH" or bt=="YATECH" then hasLab=true end
+                        if bt=="GAAIRC" or bt=="NARADR" or bt=="NAPSIS" or bt=="AMRADR" or bt=="GASPYSAT" or bt=="RADR" then hasRadar=true end
+                        if bt=="GAREFN" or bt=="NAREFN" or bt=="YAREFN" or bt=="SMIN" then refCount = refCount + 1 end
                     end
                 end
 
-                local pick, role = pickVehicle(counts, buildable, st, t3Ready)
+                local pick, role = pickVehicle(counts, buildable, st, hasLab, hasRadar, refCount)
                 if pick then
                     local okQ, queued = pcall(AI.BeginUnitProduction, h, pick)
                     if okQ and queued == true then
@@ -1037,7 +1077,9 @@ local function productionDirectorTick(frame, aiHouses, units, buildings)
                 if okBI and type(listI) == "table" then for _, id in ipairs(listI) do buildableI[id] = true end end
                 local pickI, roleI = nil, nil
                 if totalInf < 20 then
-                    if eng >= 1 then buildableI["ENGINEER"]=nil; buildableI["SENGINEER"]=nil; buildableI["YENGINEER"]=nil end
+                    st.lastEngineerOrder = st.lastEngineerOrder or -99999
+                    local engCooldown = (frame - st.lastEngineerOrder) < 1800
+                    if eng >= 1 or engCooldown then buildableI["ENGINEER"]=nil; buildableI["SENGINEER"]=nil; buildableI["YENGINEER"]=nil end
                     if basic >= 12 then for _,t in ipairs({"E1","E2","INIT","CONS","FLAKT"}) do buildableI[t]=nil end end
                     if spec >= 6 then for _,t in ipairs({"SHK","IVAN","DESO","GGI","LUNR"}) do buildableI[t]=nil end end
                     if heroes >= 1 then for _,t in ipairs({"TANY","BORIS","YURI","YURIPR"}) do buildableI[t]=nil end end
@@ -1062,6 +1104,7 @@ local function productionDirectorTick(frame, aiHouses, units, buildings)
                         st.lastInf = frame
                         st.pendingInf = st.pendingInf or {}
                         st.pendingInf[pickI] = frame
+                        if pickI=="ENGINEER" or pickI=="SENGINEER" or pickI=="YENGINEER" then st.lastEngineerOrder = frame end
                         dlog("BUILD_INF", frame, string.format("house=%s role=%s type=%s totalInf=%d", tostring(safeName(h)), tostring(roleI), pickI, totalInf))
                     end
                 end
@@ -1296,11 +1339,13 @@ end
 local function isFastFlanker(e)
     if not isGroundCombat(e) then return false end
     local t = e.t
-    if t=="FV" or t=="LTNK" or t=="HUMVEE" or t=="YTNK" or t=="AM1" or t=="CLG1" then return true end
-    -- fallback: cheaper/faster-ish non-arty non-heavy by cost heuristic
+    -- Flank raid: any mobile combat vehicle except slow artillery/superheavy glass/siege.
     if typeIn(KITE_TYPES, t) then return false end
-    if t=="MTNK" or t=="HTNK" or t=="TTNK" or t=="APOC" or t=="BFRT" or t=="SREF" or t=="V3" or t=="MIND" then return false end
-    return (e.cost or 0) > 0 and (e.cost or 0) <= 900
+    if t=="V3" or t=="DTRUCK" or t=="SREF" or t=="MIND" or t=="SCHP" then return false end
+    if t=="APOC" or t=="BFRT" then return false end
+    if t=="FV" or t=="HTK" or t=="HUMVEE" or t=="MTNK" or t=="HTNK" or t=="LTNK" or t=="YTNK" or t=="ULASHER" or t=="AM1" or t=="CLG1" or t=="TTNK" then return true end
+    -- fallback: normal combat vehicles
+    return not isFrontArty(e)
 end
 
 local function isFrontArty(e)
@@ -1579,99 +1624,18 @@ function SmartAI.Update(frame)
         local ex,ey = centroid(enemyB)
         if not ex then ex,ey = centroid(enemyU) end
 
-        -- Front Push ("Молот"): combat vehicles + artillery (+ optional infantry). No waiting for whole-map %.
-        st.front = cleanDeadPool(st.front, byId)
-        markAssigned(assigned, st.front)
-        if frame - (st.lastFrontEval or 0) >= ATK_EVAL_EVERY then
-            st.lastFrontEval = frame
-            if not st.frontGathering or #st.front == 0 then
-                local vehicles, arty, infantry = {}, {}, {}
-                for _, e in ipairs(ownU) do
-                    if (not assigned[e.id]) and e.hasPos and isGroundCombat(e) and (not typeIn(KITE_TYPES, e.t)) then
-                        if isFrontArty(e) then
-                            arty[#arty+1] = e
-                        else
-                            vehicles[#vehicles+1] = e
-                        end
-                    elseif (not assigned[e.id]) and e.hasPos and e.kind=="unit" and (not isGroundCombat(e)) and (not typeIn(AIR_TYPES, e.t))
-                        and (not typeIn(HARVESTER_TYPES, e.t)) and (not typeIn(MCV_TYPES, e.t)) and (not typeIn(ENGINEER_TYPES, e.t))
-                        and (not util.CIVIL_TYPES[e.t]) then
-                        -- infantry candidates (optional filler)
-                        infantry[#infantry+1] = e
-                    end
-                end
-                table.sort(vehicles, function(a,b) return (a.cost or 0) > (b.cost or 0) end)
-                table.sort(arty, function(a,b) return (a.cost or 0) > (b.cost or 0) end)
-                local chosen = {}
-                local vehN = 0
-                for _, e in ipairs(vehicles) do if #chosen < 28 then chosen[#chosen+1]=e.id; vehN=vehN+1 end end
-                local artyN = 0
-                for _, e in ipairs(arty) do if artyN < 3 and #chosen < 32 then chosen[#chosen+1]=e.id; artyN=artyN+1 end end
-                local infN = 0
-                for _, e in ipairs(infantry) do if infN < 10 and #chosen < 40 then chosen[#chosen+1]=e.id; infN=infN+1 end end
-                st.frontPool = chosen
-                st.frontVehN = vehN
-                st.frontGathering = vehN >= 4 -- gather when there is at least some armor
-                st.frontGatherStart = frame
-                if vehN > 0 then dlog("FRONT_POOL", frame, string.format("house=%s veh=%d arty=%d inf=%d", hk, vehN, artyN, infN)) end
-            end
+        -- Count available combat vehicles (for gating/reserve).
+        local combatVehTotal = 0
+        for _, e in ipairs(ownU) do
+            if isGroundCombat(e) and not isFrontArty(e) and not typeIn(HARVESTER_TYPES,e.t) then combatVehTotal = combatVehTotal + 1 end
         end
+        local reserveN = math.max(3, math.floor(combatVehTotal * 0.25))
 
-        if st.frontGathering then
-            st.front = {}
-            local vehAlive = 0
-            for _, id in ipairs(st.frontPool or {}) do
-                local e = byId[id]
-                if e then
-                    st.front[#st.front+1] = id
-                    if isGroundCombat(e) and not isFrontArty(e) then vehAlive = vehAlive + 1 end
-                end
-            end
-            local needVeh = 6
-            local totalCombatVeh = 0
-            for _, e in ipairs(ownU) do if isGroundCombat(e) and not isFrontArty(e) and not typeIn(HARVESTER_TYPES,e.t) then totalCombatVeh = totalCombatVeh + 1 end end
-            if totalCombatVeh >= 14 then needVeh = 10 end
-            local timedOut = (frame - (st.frontGatherStart or frame)) >= FRONT_TIMEOUT
-            local ready = vehAlive >= needVeh
-            if (ready or timedOut) and vehAlive >= 4 and frame - (st.lastFront or -99999) >= FRONT_COOLDOWN then
-                local sx,sy = ownCx,ownCy
-                local cx,cy = centroid(poolMembers(st.front, byId))
-                if cx then sx,sy=cx,cy end
-                local tgt, tx, ty = chooseFrontTarget(enemyB, enemyU, sx or 0, sy or 0)
-                if tx and ty then
-                    local sent, fail = 0, 0
-                    for _, id in ipairs(st.front) do
-                        local e = byId[id]
-                        if e then
-                            local okA = false
-                            if tgt and tgt.u then
-                                local ok1 = pcall(e.u.Attack, e.u, tgt.u)
-                                okA = ok1
-                            end
-                            if not okA then
-                                local ok2 = pcall(e.u.MoveTo, e.u, tx, ty)
-                                okA = ok2
-                            end
-                            if okA then sent = sent + 1 else fail = fail + 1 end
-                        end
-                    end
-                    st.lastFront = frame
-                    st.frontGathering = false
-                    st.frontPool = {}
-                    getKpi(hk).front = getKpi(hk).front + 1
-                    dlog("FRONT_LAUNCH", frame, string.format("house=%s sent=%d fail=%d vehAlive=%d needVeh=%d timedOut=%s target=%s at=%s,%s", hk, sent, fail, vehAlive, needVeh, tostring(timedOut), tostring(tgt and tgt.t), tostring(tx), tostring(ty)))
-                else
-                    dlog("FRONT_WAIT", frame, string.format("house=%s no_target vehAlive=%d", hk, vehAlive))
-                end
-            end
-        end
-        markAssigned(assigned, st.front)
-
-        -- Flank Raid ("Нож в бок")
+        -- Flank Raid first (so FRONT doesn't eat everything). Needs cooldown ready and >=8 combat vehicles.
         st.flank = cleanDeadPool(st.flank, byId)
         markAssigned(assigned, st.flank)
-        if st.nextFlankAt == 0 then st.nextFlankAt = frame + 900 end
-        -- phase 2: if we have active flank group in waypoint phase, monitor it
+        if st.nextFlankAt == 0 then st.nextFlankAt = frame + 1200 end
+        -- monitor waypoint phase
         if st.flankPhase == "waypoint" and #st.flank > 0 then
             local cx,cy = centroid(poolMembers(st.flank, byId))
             if cx and st.flankWaypoint then
@@ -1681,7 +1645,6 @@ function SmartAI.Update(frame)
                 local noProgress = d >= prev - 1
                 st.flankWpDist = d
                 if d <= 8 or stuck or (noProgress and (frame - (st.flankWpIssued or frame)) >= 180) then
-                    -- switch to attack phase
                     local tgt = st.flankTargetId and byId[st.flankTargetId] or nil
                     local tx,ty = st.flankTargetPos and st.flankTargetPos.x or nil, st.flankTargetPos and st.flankTargetPos.y or nil
                     local sent = 0
@@ -1702,14 +1665,18 @@ function SmartAI.Update(frame)
             end
         end
 
-        if frame >= (st.nextFlankAt or 0) and (st.flankPhase ~= "waypoint") then
+        if frame >= (st.nextFlankAt or 0) and (st.flankPhase ~= "waypoint") and combatVehTotal >= 8 then
             local candidates = {}
             for _, e in ipairs(ownU) do
                 if (not assigned[e.id]) and e.hasPos and isFastFlanker(e) and unitIdle(e) then candidates[#candidates+1] = e end
             end
             table.sort(candidates, function(a,b) return (a.cost or 0) > (b.cost or 0) end)
             local chosen = {}
-            for i=1, math.min(FLANK_MAX_UNITS, #candidates) do chosen[#chosen+1] = candidates[i] end
+            local flankNeed = 4
+            for i=1, math.min(FLANK_MAX_UNITS, #candidates) do
+                if #chosen >= flankNeed then break end
+                chosen[#chosen+1] = candidates[i]
+            end
             if #chosen >= FLANK_MIN_UNITS and ownCx and ex then
                 local side = st.flankSide or 1
                 st.flankSide = -side
@@ -1720,13 +1687,10 @@ function SmartAI.Update(frame)
                     st.flank = {}
                     for _, e in ipairs(chosen) do
                         local okM = pcall(e.u.MoveTo, e.u, wx, wy)
-                        if okM then
-                            st.flank[#st.flank+1] = e.id
-                            sent = sent + 1
-                        end
+                        if okM then st.flank[#st.flank+1] = e.id; sent = sent + 1 end
                     end
                     st.lastFlank = frame
-                    st.nextFlankAt = frame + FLANK_EVERY_MIN + math.random(0, FLANK_EVERY_MAX - FLANK_EVERY_MIN)
+                    st.nextFlankAt = frame + 1000 + math.random(0, 300)
                     st.flankPhase = "waypoint"
                     st.flankWaypoint = {x=wx,y=wy}
                     st.flankWpIssued = frame
@@ -1743,6 +1707,82 @@ function SmartAI.Update(frame)
             end
         end
         markAssigned(assigned, st.flank)
+
+        -- Front Push ("Молот"): uses remaining vehicles after flank reserve.
+        st.front = cleanDeadPool(st.front, byId)
+        markAssigned(assigned, st.front)
+        if frame - (st.lastFrontEval or 0) >= ATK_EVAL_EVERY then
+            st.lastFrontEval = frame
+            if not st.frontGathering or #st.front == 0 then
+                local vehicles, arty, infantry = {}, {}, {}
+                for _, e in ipairs(ownU) do
+                    if (not assigned[e.id]) and e.hasPos and isGroundCombat(e) and (not typeIn(KITE_TYPES, e.t)) then
+                        if isFrontArty(e) then arty[#arty+1] = e else vehicles[#vehicles+1] = e end
+                    elseif (not assigned[e.id]) and e.hasPos and e.kind=="infantry" and isGroundCombat(e) and (not typeIn(KITE_TYPES, e.t)) then
+                        infantry[#infantry+1] = e
+                    end
+                end
+                table.sort(vehicles, function(a,b) return (a.cost or 0) > (b.cost or 0) end)
+                table.sort(arty, function(a,b) return (a.cost or 0) > (b.cost or 0) end)
+                local keepReserve = math.max(2, reserveN)
+                local usableVeh = math.max(0, #vehicles - keepReserve)
+                local chosen = {}
+                local vehN = 0
+                for i=1, usableVeh do if #chosen < 28 then chosen[#chosen+1]=vehicles[i].id; vehN=vehN+1 end end
+                local artyN = 0
+                for _, e in ipairs(arty) do if artyN < 3 and #chosen < 32 then chosen[#chosen+1]=e.id; artyN=artyN+1 end end
+                local infN = 0
+                for _, e in ipairs(infantry) do if infN < 10 and #chosen < 40 then chosen[#chosen+1]=e.id; infN=infN+1 end end
+                st.frontPool = chosen
+                st.frontVehN = vehN
+                st.frontGathering = vehN >= 4
+                st.frontGatherStart = frame
+                if vehN > 0 or artyN > 0 then dlog("FRONT_POOL", frame, string.format("house=%s veh=%d arty=%d inf=%d reserve=%d", hk, vehN, artyN, infN, keepReserve)) end
+            end
+        end
+
+        if st.frontGathering then
+            st.front = {}
+            local vehAlive = 0
+            for _, id in ipairs(st.frontPool or {}) do
+                local e = byId[id]
+                if e then
+                    st.front[#st.front+1] = id
+                    if isGroundCombat(e) and not isFrontArty(e) then vehAlive = vehAlive + 1 end
+                end
+            end
+            local needVeh = 6
+            if combatVehTotal >= 14 then needVeh = 10 end
+            local timedOut = (frame - (st.frontGatherStart or frame)) >= FRONT_TIMEOUT
+            local ready = vehAlive >= needVeh
+            local firstDelayOk = frame >= 1500 -- do not suicide the naked base at 13s
+            if firstDelayOk and (ready or timedOut) and vehAlive >= 4 and frame - (st.lastFront or -99999) >= FRONT_COOLDOWN then
+                local sx,sy = ownCx,ownCy
+                local cx,cy = centroid(poolMembers(st.front, byId))
+                if cx then sx,sy=cx,cy end
+                local tgt, tx, ty = chooseFrontTarget(enemyB, enemyU, sx or 0, sy or 0)
+                if tx and ty then
+                    local sent, fail = 0, 0
+                    for _, id in ipairs(st.front) do
+                        local e = byId[id]
+                        if e then
+                            local okA = false
+                            if tgt and tgt.u then okA = pcall(e.u.Attack, e.u, tgt.u) end
+                            if not okA then okA = pcall(e.u.MoveTo, e.u, tx, ty) end
+                            if okA then sent = sent + 1 else fail = fail + 1 end
+                        end
+                    end
+                    st.lastFront = frame
+                    st.frontGathering = false
+                    st.frontPool = {}
+                    getKpi(hk).front = getKpi(hk).front + 1
+                    dlog("FRONT_LAUNCH", frame, string.format("house=%s sent=%d fail=%d vehAlive=%d needVeh=%d timedOut=%s target=%s at=%s,%s", hk, sent, fail, vehAlive, needVeh, tostring(timedOut), tostring(tgt and tgt.t), tostring(tx), tostring(ty)))
+                else
+                    dlog("FRONT_WAIT", frame, string.format("house=%s no_target vehAlive=%d", hk, vehAlive))
+                end
+            end
+        end
+        markAssigned(assigned, st.front)
 
         -- Air Strike (vector 3)
         st.air = cleanDeadPool(st.air, byId)
