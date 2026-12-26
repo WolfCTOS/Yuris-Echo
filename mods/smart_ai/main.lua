@@ -179,25 +179,52 @@ end
 local function canIssue(e)
     return e and e.u and e.id and e.hasPos
 end
-local function snapOf(u, kind)
-    local e = { u = u, kind = kind or "unit" }
-    e.id = liveId(u)
-    local okT, t = pcall(u.GetTypeName, u)
-    e.t = (okT and type(t) == "string") and t or "?"
-    local okO, oh = pcall(u.GetOwner, u)
-    e.oh = okO and oh or nil
-    local okX, x = pcall(u.GetX, u)
-    local okY, y = pcall(u.GetY, u)
-    e.x, e.y = (okX and x) or 0, (okY and y) or 0
-    e.hasPos = okX and okY and type(x) == "number" and type(y) == "number"
+local function snapOf(u, kindHint)
+    local okA, alive = pcall(u.IsAlive, u)
+    if not okA or alive ~= true then return nil end
+    local e = { u = u }
+    local ok, v = pcall(u.GetId, u)
+    if not ok or type(v) ~= "number" then return nil end
+    e.id = v
+    ok, v = pcall(u.GetOwner, u)
+    e.oh = (ok and v) or nil
+    ok, v = pcall(u.GetTypeName, u)
+    e.t = (ok and type(v) == "string") and v or "?"
+    -- kind: prefer engine GetKind() (0.6.1 pattern). Fallback to hint.
+    ok, v = pcall(u.GetKind, u)
+    local k = (ok and type(v) == "string") and v or nil
+    if not k or k == "" then k = kindHint or "unit" end
+    e.k = k
+    e.kind = k
+    -- position: prefer GetPosition() table (0.6.1), fallback to GetX/GetY.
+    ok, v = pcall(u.GetPosition, u)
+    if ok and type(v) == "table" and type(v.x) == "number" and type(v.y) == "number" then
+        e.x, e.y, e.hasPos = v.x, v.y, true
+    else
+        local okX, x = pcall(u.GetX, u)
+        local okY, y = pcall(u.GetY, u)
+        e.x, e.y = (okX and x) or 0, (okY and y) or 0
+        e.hasPos = okX and okY and type(x) == "number" and type(y) == "number"
+    end
     local okC, cost = pcall(u.GetCost, u)
-    e.cost = (okC and type(cost) == "number") and cost or 0
+    e.cost = (okC and type(cost) == "number" and cost > 0) and math.floor(cost) or 0
     local okHP, hp = pcall(u.GetHealthPercent, u)
-    e.hp = (okHP and type(hp) == "number") and hp or 1
-    if kind == "building" then
+    if okHP and type(hp) == "number" then
+        e.hp = hp
+    else
+        local okH, h = pcall(u.GetHealth, u)
+        local okM, mh = pcall(u.GetMaxHealth, u)
+        if okH and okM and type(h)=="number" and type(mh)=="number" and mh>0 then e.hp = h/mh else e.hp = 1 end
+    end
+    if e.k == "building" then
         local okPw, pw = pcall(u.GetPower, u)
         e.power = (okPw and type(pw) == "number") and pw or 0
     end
+    -- idle/attacking (useful for orders)
+    local okI, idle = pcall(u.IsIdle, u)
+    e.idle = (okI and idle == true)
+    local okAt, att = pcall(u.IsAttacking, u)
+    if okAt then e.attacking = (att == true) end
     return e
 end
 local function findSnapById(list, id)
@@ -225,16 +252,33 @@ local function orderHarvest(e, x, y)
 end
 local function isBuilding(e) return e and e.kind == "building" end
 local function isCombatUnit(e)
-    if not e or e.kind ~= "unit" or not e.hasPos then return false end
+    if not e or not e.hasPos then return false end
+    local k = e.kind or e.k
+    if k ~= "unit" and k ~= "infantry" and k ~= "aircraft" then return false end
     if typeIn(HARVESTER_TYPES, e.t) or typeIn(MCV_TYPES, e.t) or typeIn(ENGINEER_TYPES, e.t) then return false end
     if util.CIVIL_TYPES and util.CIVIL_TYPES[e.t] then return false end
     return true
 end
 local function isGroundCombat(e)
-    return isCombatUnit(e) and not typeIn(AIR_TYPES, e.t)
+    if not isCombatUnit(e) then return false end
+    local k = e.kind or e.k
+    if k == "aircraft" then return false end
+    if typeIn(AIR_TYPES, e.t) then return false end
+    return true
 end
 local function isAirCombat(e)
-    return isCombatUnit(e) and typeIn(AIR_TYPES, e.t)
+    if not isCombatUnit(e) then return false end
+    local k = e.kind or e.k
+    if k == "aircraft" then return true end
+    return typeIn(AIR_TYPES, e.t)
+end
+local function isInfantryUnit(e)
+    local k = e and (e.kind or e.k)
+    return k == "infantry"
+end
+local function isVehicleUnit(e)
+    local k = e and (e.kind or e.k)
+    return k == "unit"
 end
 local function unitValue(e)
     if not e then return 0 end
@@ -531,13 +575,29 @@ local function buildDirectorTick(frame, aiHouses, units, buildings)
                                 #groups,
                                 (#missing > 0) and table.concat(missing, ",") or "-",
                                 att.n))
+                        else
+                            dlog("BD_WHY", frame, string.format("house=%s reason=queue_failed type=%s role=%s okQ=%s queued=%s", tostring(h:GetName()), tostring(pick), tostring(role), tostring(okQ), tostring(queued)))
                         end
                         end
                     elseif frame - st.idleLogged >= BUILD_IDLE_LOG_EVERY then
                         st.idleLogged = frame
-                        dlog("BUILD_IDLE", frame, string.format(
-                            "house=%s buildable=%d reason=no_plan_item",
-                            tostring(h:GetName()), nBuildable))
+                        local credits = -1
+                        if type(h.GetCredits)=="function" then local okC,c=pcall(h.GetCredits,h); if okC and type(c)=="number" then credits=c end end
+                        local bnames = {}
+                        for k,_ in pairs(buildable) do bnames[#bnames+1]=k end
+                        table.sort(bnames)
+                        local bsample = table.concat(bnames, ",")
+                        if #bsample > 220 then bsample = bsample:sub(1,220) .. "..." end
+                        dlog("BD_WHY", frame, string.format(
+                            "house=%s reason=no_plan_item buildable=%d credits=%s buildableList=%s",
+                            tostring(h:GetName()), nBuildable, tostring(credits), bsample))
+                    end
+                else
+                    if frame - (st.busyLogged or 0) >= 3000 then
+                        st.busyLogged = frame
+                        local credits = -1
+                        if type(h.GetCredits)=="function" then local okC,c=pcall(h.GetCredits,h); if okC and type(c)=="number" then credits=c end end
+                        dlog("BD_WHY", frame, string.format("house=%s reason=busy credits=%s progType=%s", tostring(h:GetName()), tostring(credits), tostring(prog and prog.type)))
                     end
                 end
             end
@@ -910,6 +970,13 @@ local function productionDirectorTick(frame, aiHouses, units, buildings)
                 local okB, list = pcall(AI.GetBuildableUnits, h)
                 if okB and type(list) == "table" then
                     for _, id in ipairs(list) do buildable[id] = true end
+                end
+                if not st.pdCapLogged and okB and type(list) == "table" and #list > 0 then
+                    st.pdCapLogged = true
+                    local names = {}
+                    for _, id in ipairs(list) do names[#names+1] = tostring(id) end
+                    table.sort(names)
+                    dlog("PD_CAP", frame, string.format("house=%s buildableUnits=%s", tostring(safeName(h)), table.concat(names, ",")))
                 end
 
                 local hasLab = false
@@ -1365,29 +1432,32 @@ function SmartAI.Update(frame)
     local units, buildings = {}, {}
     local byId = {}
 
-    -- Gather units
+    local seenIds = {}
+    local function addSnap(u, kindHint, into)
+        local e = snapOf(u, kindHint)
+        if not e or not e.id then return end
+        if seenIds[e.id] then return end
+        seenIds[e.id] = true
+        byId[e.id] = e
+        into[#into+1] = e
+    end
+    -- Gather units/infantry/aircraft (robust across LuaAPI variants).
     local okU, unitList = pcall(function() return World and World.GetUnits and World.GetUnits() end)
     if okU and type(unitList) == "table" then
-        for _, u in ipairs(unitList) do
-            local okA, alive = pcall(u.IsAlive, u)
-            if okA and alive then
-                local e = snapOf(u, "unit")
-                if e.id then byId[e.id] = e end
-                units[#units+1] = e
-            end
-        end
+        for _, u in ipairs(unitList) do addSnap(u, "unit", units) end
+    end
+    local okI, infList = pcall(function() return World and World.GetInfantry and World.GetInfantry() end)
+    if okI and type(infList) == "table" then
+        for _, u in ipairs(infList) do addSnap(u, "infantry", units) end
+    end
+    local okA, airList = pcall(function() return World and World.GetAircraft and World.GetAircraft() end)
+    if okA and type(airList) == "table" then
+        for _, u in ipairs(airList) do addSnap(u, "aircraft", units) end
     end
     -- Gather buildings
     local okB, bldList = pcall(function() return World and World.GetBuildings and World.GetBuildings() end)
     if okB and type(bldList) == "table" then
-        for _, b in ipairs(bldList) do
-            local okA, alive = pcall(b.IsAlive, b)
-            if okA and alive then
-                local e = snapOf(b, "building")
-                if e.id then byId[e.id] = e end
-                buildings[#buildings+1] = e
-            end
-        end
+        for _, b in ipairs(bldList) do addSnap(b, "building", buildings) end
     end
 
     local aiHouses = getHouses(units, buildings)
@@ -1757,8 +1827,12 @@ function SmartAI.Update(frame)
         -- === KPI every ~3000 frames ===
         do
             local k = getKpi(hk)
-            local combat = 0
-            for _, e in ipairs(ownU) do if isCombatUnit(e) then combat=combat+1 end end
+            local combat, infCount, vehCount = 0, 0, 0
+            for _, e in ipairs(ownU) do
+                if isInfantryUnit(e) then infCount = infCount + 1 end
+                if isVehicleUnit(e) and not typeIn(HARVESTER_TYPES, e.t) and not typeIn(MCV_TYPES, e.t) then vehCount = vehCount + 1 end
+                if isCombatUnit(e) then combat=combat+1 end
+            end
             if k.lastUnits > 0 and combat < k.lastUnits then k.lost = k.lost + (k.lastUnits - combat) end
             k.lastUnits = combat
             -- WF idle tracking
@@ -1783,8 +1857,8 @@ function SmartAI.Update(frame)
                 if type(h.GetCredits) == "function" then local okC,c = pcall(h.GetCredits, h); if okC and type(c)=="number" then credits=c end end
                 local idlePct = 0
                 if k.wfTicks > 0 then idlePct = math.floor((k.wfIdle / k.wfTicks) * 100) end
-                dlog("KPI", frame, string.format("house=%s credits=%s harv=%d wf=%d ref=%d combat=%d lost=%d front=%d flank=%d air=%d kite=%d wfIdlePct=%d%%",
-                    hk, tostring(credits), harvCount, wfCount, refCount, combat, k.lost, k.front, k.flank, k.air, k.kite, idlePct))
+                dlog("KPI", frame, string.format("house=%s credits=%s harv=%d inf=%d veh=%d wf=%d ref=%d combat=%d lost=%d front=%d flank=%d air=%d kite=%d wfIdlePct=%d%%",
+                    hk, tostring(credits), harvCount, infCount, vehCount, wfCount, refCount, combat, k.lost, k.front, k.flank, k.air, k.kite, idlePct))
                 k.lastKpi = frame
                 k.wfIdle = 0
                 k.wfTicks = 0
