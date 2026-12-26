@@ -1,6 +1,6 @@
--- Version- Alpha 0.4.0-pressure
--- SmartAI "3-Flank Pressure + Artillery Kite" (clean base: 39ee3d2 superweapon/build core)
--- Goal: relentless macro + 3-vector pressure. No passive paralysis layers.
+-- Version- Alpha 0.4.1-air-naval
+-- SmartAI "3-Flank Pressure + Air + Sea" (clean base: 39ee3d2 superweapon/build core)
+-- Goal: relentless macro + 3-vector land pressure + ZEP push + compact naval flank. No passive paralysis layers.
 local util = require("framework.util")
 
 local SmartAI = {}
@@ -89,7 +89,16 @@ local HARVESTER_TYPES = { HARV = true, CMIN = true, SMIN = true }
 local MCV_TYPES = { AMCV = true, SMCV = true, PCV = true }
 local ANCHOR_MCV = { GACNST = true, NACNST = true, YACNST = true, AMCV = true, SMCV = true, PCV = true }
 local ENGINEER_TYPES = { ENGINEER = true, SENGINEER = true, YENGINEER = true }
-local AIR_TYPES = { ORCA = true, BEAG = true, ZEP = true, SCHP = true }
+local AIR_TYPES = { ORCA = true, BEAG = true, ZEP = true, SCHP = true, DISK = true }
+local FAST_AIR = { ORCA = true, BEAG = true }
+local HEAVY_AIR = { ZEP = true, SCHP = true, DISK = true }
+-- Naval (verified rulesmd.ini): yards + combat ships. SDREAD/ADREAD are land-dread vehicles in this mod but treated as naval threats.
+local NAVAL_YARD_TYPES = { GAYARD=true, NAYARD=true, YAYARD=true }
+local NAVAL_TYPES = { DEST=true, AEGIS=true, DLPH=true, CARRIER=true, SUB=true, HYD=true, SQD=true, DRED=true, SDREAD=true, ADREAD=true, BSUB=true, CDEST=true, YHVR=true, LCRF=true, SAPC=true, VLAD=true, TUG=true, CRUISE=true }
+local NAVAL_COMBAT = { DEST=true, AEGIS=true, DLPH=true, CARRIER=true, SUB=true, HYD=true, SQD=true, DRED=true, SDREAD=true, ADREAD=true, BSUB=true, CDEST=true, YHVR=true }
+local NAVAL_ESCORT = { DEST=true, AEGIS=true, DLPH=true, HYD=true, SUB=true, SQD=true, BSUB=true, CDEST=true, YHVR=true }
+local NAVAL_SIEGE  = { DRED=true, CARRIER=true, SDREAD=true, ADREAD=true, BSUB=true }
+local NAVAL_THREAT = { DRED=true, SDREAD=true, ADREAD=true, DEST=true, CARRIER=true, AEGIS=true, HYD=true, SUB=true, SQD=true, BSUB=true, DLPH=true, CDEST=true, YHVR=true }
 
 -- Artillery / glass-cannon kite set (only these may retreat).
 local KITE_TYPES = {
@@ -260,11 +269,16 @@ local function isCombatUnit(e)
     if util.CIVIL_TYPES and util.CIVIL_TYPES[e.t] then return false end
     return true
 end
+local function isNavalCombat(e)
+    if not e or not e.hasPos then return false end
+    return typeIn(NAVAL_TYPES, e.t) == true
+end
 local function isGroundCombat(e)
     if not isCombatUnit(e) then return false end
     local k = e.kind or e.k
     if k == "aircraft" then return false end
     if typeIn(AIR_TYPES, e.t) then return false end
+    if typeIn(NAVAL_TYPES, e.t) then return false end
     return true
 end
 local function isAirCombat(e)
@@ -332,6 +346,7 @@ local BUILD_PLAN = {
     { role = "barracks", want = 1, types = { "NAHAND", "GAPILE", "YABRCK" } },
     { role = "war",      want = 1, types = { "NAWEAP", "GAWEAP", "YAWEAP" } },
     { role = "radar",    want = 1, types = { "NARADR", "GAAIRC", "NAPSIS" } },
+    { role = "naval",    want = 1, types = { "GAYARD", "NAYARD", "YAYARD" } },
     { role = "power",    want = 2, types = BUILD_POWER_TYPES },
     { role = "tech",     want = 1, types = { "NATECH", "GATECH", "YATECH" } },
     -- Immediately after Battle Lab
@@ -409,7 +424,8 @@ local function buildEnsure(h, target, counts, buildable, depth, seen)
     return nil
 end
 
-local function buildPick(h, counts, buildable)
+local function buildPick(h, counts, buildable, ctx)
+    ctx = ctx or {}
     local credits = -1
     if type(h.GetCredits) == "function" then local okC,c = pcall(h.GetCredits, h); if okC and type(c)=="number" then credits=c end end
     local highCash = credits >= 25000
@@ -428,6 +444,17 @@ local function buildPick(h, counts, buildable)
     local warN = (counts.NAWEAP or 0) + (counts.GAWEAP or 0) + (counts.YAWEAP or 0)
     local swN = 0
     for _, t in ipairs(BUILD_SW_TYPES) do swN = swN + (counts[t] or 0) end
+    local navalCount = (counts.GAYARD or 0) + (counts.NAYARD or 0) + (counts.YAYARD or 0)
+    local navalBlocked = ctx.navalBlocked == true
+    local navalWanted = ctx.navalWanted == true
+
+    -- Priority naval yard when enemy fleet seen: only after WF1+Radar baseline exists.
+    if navalWanted and (not navalBlocked) and navalCount < 1 and warN >= 1 and ((counts.NARADR or 0)+(counts.GAAIRC or 0)+(counts.NAPSIS or 0)) >= 1 then
+        for _, t in ipairs({"GAYARD","NAYARD","YAYARD"}) do
+            local nextT = buildEnsure(h, t, counts, buildable, 0)
+            if nextT then return nextT, "naval" end
+        end
+    end
 
     for _, item in ipairs(BUILD_PLAN) do
         -- High-cash adaptation: don't place Ref #2/#3 above Lab, WF#2/#3 and attacking SW.
@@ -435,6 +462,9 @@ local function buildPick(h, counts, buildable)
             if (not hasLab) or warN < 2 or swN < 1 then
                 goto continue_plan
             end
+        end
+        if item.role == "naval" then
+            if navalBlocked or navalCount >= (item.want or 1) then goto continue_plan end
         end
 
         if buildRoleCount(item.types, counts) < item.want then
@@ -579,7 +609,40 @@ local function buildDirectorTick(frame, aiHouses, units, buildings)
                             tostring(h:GetName()), table.concat(parts, " ")))
                     end
 
-                    local pick, role = buildPick(h, counts, buildable)
+                    -- Naval: detect enemy fleet/yard and dry-map unavailability.
+                    local enemyNaval, enemyNavalYard = 0, 0
+                    for _, e in ipairs(units) do
+                        if e.oh ~= h and e.oh and not util.is_neutral_house(e.oh) then
+                            local okA, al = pcall(e.oh.IsAlliedWith, e.oh, h)
+                            if not (okA and al == true) and typeIn(NAVAL_THREAT, e.t) then enemyNaval = enemyNaval + 1 end
+                        end
+                    end
+                    for _, b in ipairs(buildings) do
+                        if b.oh ~= h and b.oh and not util.is_neutral_house(b.oh) and typeIn(NAVAL_YARD_TYPES, b.t) then
+                            local okA, al = pcall(b.oh.IsAlliedWith, b.oh, h)
+                            if not (okA and al == true) then enemyNavalYard = enemyNavalYard + 1 end
+                        end
+                    end
+                    local navalWanted = (enemyNaval + enemyNavalYard) > 0
+                    local navalBlocked = false
+                    if st.navalUnavailableUntil and frame < st.navalUnavailableUntil then navalBlocked = true end
+                    local ownYard = (counts.GAYARD or 0) + (counts.NAYARD or 0) + (counts.YAYARD or 0)
+                    if ownYard < 1 and not navalBlocked then
+                        local yardBuildable = (buildable.GAYARD == true) or (buildable.NAYARD == true) or (buildable.YAYARD == true)
+                        if (not yardBuildable) and frame > 3000 then
+                            -- no yard buildable on this map/faction context -> dry/unsupported
+                            st.navalNoBuildable = (st.navalNoBuildable or 0) + 1
+                            if st.navalNoBuildable >= 2 then
+                                st.navalUnavailableUntil = frame + 18000
+                                navalBlocked = true
+                                dlog("NAVAL_SKIP", frame, string.format("house=%s reason=no_buildable until=%d", tostring(h:GetName()), st.navalUnavailableUntil))
+                            end
+                        else
+                            st.navalNoBuildable = 0
+                        end
+                    end
+
+                    local pick, role = buildPick(h, counts, buildable, { navalWanted = navalWanted, navalBlocked = navalBlocked })
                     if pick then
                         -- Retry on the next decision window even on failure:
                         -- no per-scan retry storm.
@@ -619,6 +682,13 @@ local function buildDirectorTick(frame, aiHouses, units, buildings)
                                 att.n))
                         else
                             dlog("BD_WHY", frame, string.format("house=%s reason=queue_failed type=%s role=%s okQ=%s queued=%s", tostring(h:GetName()), tostring(pick), tostring(role), tostring(okQ), tostring(queued)))
+                            if role == "naval" and typeIn(NAVAL_YARD_TYPES, pick) then
+                                st.navalFail = (st.navalFail or 0) + 1
+                                if st.navalFail >= 2 then
+                                    st.navalUnavailableUntil = frame + 18000
+                                    dlog("NAVAL_SKIP", frame, string.format("house=%s reason=queue_failed type=%s fails=%d until=%d", tostring(h:GetName()), tostring(pick), st.navalFail, st.navalUnavailableUntil))
+                                end
+                            end
                         end
                         end
                     elseif frame - st.idleLogged >= BUILD_IDLE_LOG_EVERY then
@@ -922,7 +992,7 @@ local function pickVehicle(counts, buildable, st, hasLab, hasRadar, refCount, cr
     end
 
     -- Hard caps prevent one cheap type from monopolizing the queue.
-    local caps = { BFRT=2, ZEP=3, SCHP=3, DTRUCK=2, HTK=4, FV=5, HUMVEE=4 }
+    local caps = { BFRT=2, ZEP=5, SCHP=3, DISK=5, DTRUCK=2, HTK=4, FV=5, HUMVEE=4 }
 
     -- Post-Lab: do NOT fall back to T1 tank floor. Go T3 + arty + airwf immediately.
     if hasLab and richForT3 then
@@ -939,7 +1009,7 @@ local function pickVehicle(counts, buildable, st, hasLab, hasRadar, refCount, cr
             if t then st.combatSinceHarv = st.combatSinceHarv + 1; return t, "arty" end
         end
         -- Anti-siege/naval/air threat counter: prioritize flying/long-range.
-        if antiSiege and (artyN < 3 or (zepN+schpN) < 2) then
+        if antiSiege and (artyN < 3 or (zepN+schpN+(counts.DISK or 0)) < 2) then
             local t = pdPickRoundRobin({"SCHP","ZEP","V3","SREF","DISK","MGTK","APOC"}, counts, buildable, caps, "antisiege", st)
             if t then st.combatSinceHarv = st.combatSinceHarv + 1; return t, "antisiege" end
         end
@@ -948,7 +1018,7 @@ local function pickVehicle(counts, buildable, st, hasLab, hasRadar, refCount, cr
         local function addRole(name, weight) for i=1,weight do roles[#roles+1]=name end end
         addRole("t3", antiSiege and 3 or 5)
         addRole("arty", (artyN < 4) and 4 or 2)
-        addRole("airwf", ((zepN+schpN) < 4) and 4 or (antiSiege and 3 or 1))
+        addRole("airwf", ((zepN+schpN+(counts.DISK or 0)) < 5) and 4 or (antiSiege and 3 or 1))
         addRole("tank", antiSiege and 1 or 2)
         addRole("raider", (realRaiderN < 4) and 2 or 1)
         if antiSiege then addRole("arty", 3); addRole("airwf", 3) end
@@ -958,7 +1028,7 @@ local function pickVehicle(counts, buildable, st, hasLab, hasRadar, refCount, cr
                 return pdPickRoundRobin({"V3","SREF","MIND","SCHP"}, counts, buildable, caps, "arty", st), "arty"
             end
             if r == "airwf" then
-                return pdPickRoundRobin({"ZEP","SCHP"}, counts, buildable, caps, "airwf", st), "airwf"
+                return pdPickRoundRobin({"ZEP","SCHP","DISK"}, counts, buildable, caps, "airwf", st), "airwf"
             end
             if r == "raider" then
                 return pdPickRoundRobin({"HUMVEE","LTNK","ULASHER","AM1","CLG1","FV","MGTK","YTNK","DISK","HTK"}, counts, buildable, caps, "raider", st), "raider"
@@ -1230,6 +1300,93 @@ local function productionDirectorTick(frame, aiHouses, units, buildings)
                 end
             end
         end
+
+        -- NAVAL (shipyard queue, independent from WF). Uses AI.QueueUnit (archive-proven).
+        do
+            local hasYardN = false
+            for _, b in ipairs(buildings) do
+                if b.oh == h and typeIn(NAVAL_YARD_TYPES, b.t) then hasYardN = true break end
+            end
+            if hasYardN and type(AI.QueueUnit) == "function" and type(AI.GetBuildableUnits) == "function"
+                and frame - (st.lastNaval or 0) >= 240 then
+                st.lastNaval = frame
+                st.pendingNaval = st.pendingNaval or {}
+                local nCounts, ownShips = {}, 0
+                local eShips, eYards = 0, 0
+                for _, e in ipairs(units) do
+                    local key = e.t:match("%%-(.+)$") or e.t
+                    if typeIn(NAVAL_TYPES, key) then
+                        if e.oh == h then
+                            nCounts[key] = (nCounts[key] or 0) + 1
+                            ownShips = ownShips + 1
+                        elseif e.oh and not util.is_neutral_house(e.oh) then
+                            local okA, al = pcall(e.oh.IsAlliedWith, e.oh, h)
+                            if not (okA and al == true) then eShips = eShips + 1 end
+                        end
+                    end
+                end
+                for _, b in ipairs(buildings) do
+                    if b.oh and b.oh ~= h and typeIn(NAVAL_YARD_TYPES, b.t) and not util.is_neutral_house(b.oh) then
+                        local okA, al = pcall(b.oh.IsAlliedWith, b.oh, h)
+                        if not (okA and al == true) then eYards = eYards + 1 end
+                    end
+                end
+                for pType, pFrame in pairs(st.pendingNaval) do
+                    if frame - pFrame < 3600 then
+                        nCounts[pType] = (nCounts[pType] or 0) + 1
+                        ownShips = ownShips + 1
+                    else
+                        st.pendingNaval[pType] = nil
+                    end
+                end
+                local threatSea = (eShips + eYards) > 0
+                local escortWant = threatSea and 6 or 3
+                local siegeWant  = threatSea and 4 or 2
+                local function nCount(list)
+                    local n = 0
+                    for _, t in ipairs(list) do n = n + (nCounts[t] or 0) end
+                    return n
+                end
+                local escortN = nCount({"DEST","SUB","HYD","BSUB","AEGIS","SQD","DLPH","CDEST","YHVR"})
+                local siegeN  = nCount({"DRED","CARRIER","BSUB","SDREAD","ADREAD"})
+                local buildShips = {}
+                local okB, listB = pcall(AI.GetBuildableUnits, h)
+                if okB and type(listB) == "table" then
+                    for _, id in ipairs(listB) do
+                        local k = tostring(id):match("%%-(.+)$") or tostring(id)
+                        if typeIn(NAVAL_COMBAT, k) then buildShips[k] = id end
+                    end
+                end
+                local pickN, roleN = nil, nil
+                local plan
+                if threatSea and escortN < escortWant then
+                    plan = {{role="escort", types={"SUB","DEST","HYD","AEGIS","SQD","DLPH","BSUB","CDEST","YHVR"}}}
+                elseif siegeN < siegeWant then
+                    plan = {{role="siege", types={"DRED","CARRIER","BSUB","SDREAD","ADREAD"}}}
+                elseif escortN < escortWant then
+                    plan = {{role="escort", types={"DEST","SUB","HYD","BSUB","AEGIS","SQD","DLPH","CDEST","YHVR"}}}
+                end
+                if plan then
+                    for _, item in ipairs(plan) do
+                        for _, t in ipairs(item.types) do
+                            local real = buildShips[t]
+                            if real then pickN = real; roleN = item.role break end
+                        end
+                        if pickN then break end
+                    end
+                end
+                if pickN then
+                    local okQ, q = pcall(AI.QueueUnit, h, pickN)
+                    if okQ and q == true then
+                        st.pendingNaval[pickN] = frame
+                        local hkN = tostring(safeName(h) or "house")
+                        local kpiN = SmartAI._kpi and SmartAI._kpi[hkN]
+                        if kpiN then kpiN.navalQueued = (kpiN.navalQueued or 0) + 1 end
+                        dlog("NAVAL_QUEUE", frame, string.format("house=%s role=%s type=%s ownShips=%d eShips=%d eYards=%d escort=%d/%d siege=%d/%d", tostring(safeName(h)), tostring(roleN), tostring(pickN), ownShips, eShips, eYards, escortN, escortWant, siegeN, siegeWant))
+                    end
+                end
+            end
+        end
     end
 end
 
@@ -1280,7 +1437,7 @@ end
 local function getKpi(hk)
     local st = SmartAI._kpi[hk]
     if not st then
-        st = { front=0, flank=0, air=0, kite=0, built=0, lost=0, lastUnits=0, wfIdle=0, wfTicks=0, lastKpi=0 }
+        st = { front=0, flank=0, air=0, kite=0, naval=0, zep=0, navalQueued=0, built=0, lost=0, lastUnits=0, wfIdle=0, wfTicks=0, lastKpi=0 }
         SmartAI._kpi[hk] = st
     end
     return st
@@ -1964,9 +2121,119 @@ function SmartAI.Update(frame)
         end
         markAssigned(assigned, st.flank)
 
-        -- Air Strike (vector 3)
+        -- Air Strike (vector 3): fast air (ORCA/BEAG) + heavy air (ZEP/SCHP/DISK)
         st.air = cleanDeadPool(st.air, byId)
         markAssigned(assigned, st.air)
+        st.airHeavy = st.airHeavy or {} -- uid -> lastRetargetFrame
+        -- cleanup heavy map
+        for uid,_ in pairs(st.airHeavy) do if not byId[uid] then st.airHeavy[uid]=nil end end
+
+        local fastAir, heavyAir = {}, {}
+        for _, e in ipairs(ownU) do
+            if e.hasPos and isAirCombat(e) then
+                if typeIn(HEAVY_AIR, e.t) then
+                    heavyAir[#heavyAir+1] = e
+                elseif (not assigned[e.id]) then
+                    fastAir[#fastAir+1] = e
+                end
+            end
+        end
+
+        -- Fast air: ORCA/BEAG pack >=3, cooldown ~900f
+        if frame - (st.lastAir or -99999) >= AIR_COOLDOWN and #fastAir >= 3 then
+            table.sort(fastAir, function(a,b)
+                local ai = unitIdle(a) and 1 or 0
+                local bi = unitIdle(b) and 1 or 0
+                if ai ~= bi then return ai > bi end
+                return (a.cost or 0) > (b.cost or 0)
+            end)
+            local chosen = {}
+            for i=1, math.min(AIR_MAX_UNITS, #fastAir) do chosen[#chosen+1]=fastAir[i] end
+            local tgt = nil
+            if frame - (st.lastFront or -99999) < 1200 then
+                tgt = nearestEnemyPower(enemyB, ex or 0, ey or 0)
+            end
+            if not tgt then
+                for _, b in ipairs(enemyB) do
+                    if b.hasPos then
+                        local t=b.t
+                        if t=="GAAIRC" or t=="NARADR" or t=="NAPSIS" or t=="GATECH" or t=="NATECH" or t=="YATECH" or typeIn(DEFENSE_TYPES,t) then tgt=b; break end
+                    end
+                end
+            end
+            if not tgt then tgt = nearestEnemyHarvester(enemyU, ex or 0, ey or 0) end
+            if not tgt then tgt = nearestEnemyBuilding(enemyB, ex or 0, ey or 0, true) end
+            if tgt and tgt.hasPos then
+                local sent, fail=0, 0
+                for _, e in ipairs(chosen) do
+                    local okA = pcall(e.u.Attack, e.u, tgt.u)
+                    if okA then sent=sent+1; st.air[#st.air+1]=e.id else fail=fail+1 end
+                end
+                st.lastAir = frame
+                getKpi(hk).air = getKpi(hk).air + 1
+                dlog("AIR_LAUNCH", frame, string.format("house=%s kind=fast sent=%d fail=%d target=%s at=%d,%d", hk, sent, fail, tostring(tgt.t), tgt.x, tgt.y))
+            end
+        end
+
+        -- Heavy air: ZEP/SCHP/DISK. No 900f pause; retarget idle every ~180f.
+        do
+            local function heavyTargetFor(e)
+                -- SCHP/ZEP can prioritize enemy ships threatening own base.
+                if e.t == "SCHP" or e.t == "ZEP" then
+                    local bestShip, bestD = nil, 60*60
+                    local ox,oy = ownCx,ownCy
+                    if ox then
+                        for _, en in ipairs(enemyU) do
+                            if en.hasPos and typeIn(NAVAL_THREAT, en.t) then
+                                local d = dist2(ox,oy,en.x,en.y)
+                                if d < bestD then bestD=d; bestShip=en end
+                            end
+                        end
+                    end
+                    if bestShip then return bestShip, "ship" end
+                end
+                local fat = nil
+                for _, tname in ipairs({"GACNST","NACNST","YACNST","NAMISL","GAWEAT","YAPPET","NAIRON","GACSPH","YAGNTC","GATECH","NATECH","YATECH","GAWEAP","NAWEAP","YAWEAP","NAREFN","GAREFN","YAREFN","SMIN","NAPOWR","GAPOWR","YAPOWR"}) do
+                    for _, b in ipairs(enemyB) do
+                        if b.hasPos and b.t == tname then fat = b; break end
+                    end
+                    if fat then break end
+                end
+                if not fat then fat = nearestEnemyBuilding(enemyB, e.x, e.y, true) end
+                if not fat then fat = nearestEnemyHarvester(enemyU, e.x, e.y) end
+                if not fat then fat = nearestEnemyBuilding(enemyB, e.x, e.y, false) end
+                return fat, "base"
+            end
+
+            local zepCount = 0
+            for _, e in ipairs(heavyAir) do if e.t == "ZEP" then zepCount = zepCount + 1 end end
+            local combatReady = (combatVehTotal >= 6) or ((st.lastFront or -99999) > 0)
+            local shouldPushZep = zepCount >= 2 or (zepCount >= 1 and (combatReady or frame > 9000))
+            local sentH = 0
+            for _, e in ipairs(heavyAir) do
+                local canPush = (e.t ~= "ZEP") or shouldPushZep
+                local last = st.airHeavy[e.id] or -99999
+                local needRetarget = unitIdle(e) or (frame - last >= 180)
+                if canPush and needRetarget then
+                    local tgt, why = heavyTargetFor(e)
+                    if tgt and tgt.u then
+                        local okA = pcall(e.u.Attack, e.u, tgt.u)
+                        if okA then
+                            st.airHeavy[e.id] = frame
+                            st.air[#st.air+1] = e.id
+                            sentH = sentH + 1
+                            if e.t == "ZEP" then getKpi(hk).zep = (getKpi(hk).zep or 0) + 1; dlog("ZEP_PUSH", frame, string.format("house=%s zep=%s target=%s why=%s at=%s,%s", hk, tostring(e.id), tostring(tgt.t), tostring(why), tostring(tgt.x), tostring(tgt.y))) end
+                        end
+                    end
+                end
+            end
+            if sentH > 0 then
+                getKpi(hk).air = getKpi(hk).air + 1
+                dlog("AIR_LAUNCH", frame, string.format("house=%s kind=heavy sent=%d zepCount=%d", hk, sentH, zepCount))
+            end
+        end
+        markAssigned(assigned, st.air)
+
         if frame - (st.lastAir or -99999) >= AIR_COOLDOWN then
             local air = {}
             for _, e in ipairs(ownU) do
@@ -2055,13 +2322,112 @@ function SmartAI.Update(frame)
             end
         end
 
+        -- === NAVAL ATTACK (compact 4th flank, every ~240f) ===
+        do
+            st.lastNavalAtk = st.lastNavalAtk or -99999
+            if frame - st.lastNavalAtk >= 240 then
+                local ownShips = {}
+                for _, e in ipairs(ownU) do
+                    if e.hasPos and typeIn(NAVAL_COMBAT, e.t) then ownShips[#ownShips+1] = e end
+                end
+                if #ownShips > 0 then
+                    st.lastNavalAtk = frame
+                    local enemyShips, enemyShipSiege, enemyYards = {}, {}, {}
+                    for _, e in ipairs(enemyU) do
+                        if e.hasPos and typeIn(NAVAL_THREAT, e.t) then
+                            enemyShips[#enemyShips+1] = e
+                            if typeIn(NAVAL_SIEGE, e.t) then enemyShipSiege[#enemyShipSiege+1] = e end
+                        end
+                    end
+                    for _, b in ipairs(enemyB) do
+                        if b.hasPos and typeIn(NAVAL_YARD_TYPES, b.t) then enemyYards[#enemyYards+1] = b end
+                    end
+                    local function nearest(list, x, y)
+                        local best, bd = nil, nil
+                        for _, e in ipairs(list) do
+                            local d = dist2(x,y,e.x,e.y)
+                            if (not bd) or d < bd then bd=d; best=e end
+                        end
+                        return best, bd
+                    end
+                    local function nearestCoastalBuilding(x,y)
+                        local best,bd=nil,nil
+                        for _, b in ipairs(enemyB) do
+                            if b.hasPos then
+                                local t=b.t
+                                if t=='GACNST' or t=='NACNST' or t=='YACNST' or t=='NAMISL' or t=='GAWEAT' or t=='YAPPET' or t=='NAIRON' or t=='GACSPH' or t=='YAGNTC' or t=='NAPOWR' or t=='GAPOWR' or t=='YAPOWR' or t=='NAREFN' or t=='GAREFN' or t=='YAREFN' or t=='GAWEAP' or t=='NAWEAP' or t=='YAWEAP' then
+                                    local d=dist2(x,y,b.x,b.y)
+                                    if (not bd) or d < bd then bd=d; best=b end
+                                end
+                            end
+                        end
+                        return best,bd
+                    end
+                    local orders = 0
+                    for _, s in ipairs(ownShips) do
+                        local tgt, why = nil, nil
+                        local isSiege = typeIn(NAVAL_SIEGE, s.t)
+                        local isEscort = typeIn(NAVAL_ESCORT, s.t)
+                        if isSiege then
+                            -- light kite from close subs/squid/destroyer
+                            local threat, td = nil, 999999
+                            for _, en in ipairs(enemyShips) do
+                                if en.t ~= s.t then
+                                    local d = dist2(s.x,s.y,en.x,en.y)
+                                    if d < td then td=d; threat=en end
+                                end
+                            end
+                            if threat and td <= (7*7) and (threat.t == 'SUB' or threat.t == 'SQD' or threat.t == 'HYD' or threat.t == 'DEST' or threat.t == 'AEGIS' or threat.t == 'DLPH' or threat.t == 'BSUB' or threat.t == 'CDEST' or threat.t == 'YHVR') then
+                                -- retreat slightly toward own CY/yard
+                                local ox,oy = ownCx,ownCy
+                                if not ox then ox,oy=s.x-1,s.y-1 end
+                                local dx,dy=ox-s.x, oy-s.y
+                                local len=math.sqrt(dx*dx+dy*dy); if len < 0.001 then dx,dy,len=-1,-1,1.414 end
+                                local rx,ry=clampCell(s.x + (dx/len)*6, s.y + (dy/len)*6)
+                                if orderMove(s, rx, ry) then orders=orders+1 end
+                                tgt = nil
+                            else
+                                tgt = nearest(enemyYards, s.x, s.y)
+                                why = 'yard'
+                                if not tgt then tgt = nearestCoastalBuilding(s.x,s.y); why='coast' end
+                                if not tgt then tgt = nearest(enemyShips, s.x, s.y); why='ship' end
+                            end
+                        else
+                            -- escort/anti-fleet
+                            tgt = nearest(enemyShipSiege, s.x, s.y); why='siege_ship'
+                            if not tgt then tgt = nearest(enemyYards, s.x, s.y); why='yard' end
+                            if not tgt then tgt = nearest(enemyShips, s.x, s.y); why='ship' end
+                            if not tgt then tgt = nearestCoastalBuilding(s.x,s.y); why='coast' end
+                        end
+                        if tgt and tgt.u and (isEscort or (isSiege and (not (typeIn(NAVAL_SIEGE, s.t) and false)))) then
+                            -- only issue attack for idle or periodic retarget
+                            local need = unitIdle(s) or (frame - ((st.navalRetarget or {})[s.id] or -99999) >= 240)
+                            if need then
+                                local okA = pcall(s.u.Attack, s.u, tgt.u)
+                                if okA then
+                                    st.navalRetarget = st.navalRetarget or {}
+                                    st.navalRetarget[s.id] = frame
+                                    orders = orders + 1
+                                end
+                            end
+                        end
+                    end
+                    if orders > 0 then
+                        local k = getKpi(hk); k.naval = (k.naval or 0) + orders
+                        dlog("NAVAL_ATK", frame, string.format("house=%s orders=%d ships=%d eShips=%d eYards=%d", hk, orders, #ownShips, #enemyShips, #enemyYards))
+                    end
+                end
+            end
+        end
+
         -- === KPI every ~3000 frames ===
         do
             local k = getKpi(hk)
-            local combat, infCount, vehCount = 0, 0, 0
+            local combat, infCount, vehCount, shipCount = 0, 0, 0, 0
             for _, e in ipairs(ownU) do
                 if isInfantryUnit(e) then infCount = infCount + 1 end
-                if isVehicleUnit(e) and not typeIn(HARVESTER_TYPES, e.t) and not typeIn(MCV_TYPES, e.t) then vehCount = vehCount + 1 end
+                if isVehicleUnit(e) and not typeIn(HARVESTER_TYPES, e.t) and not typeIn(MCV_TYPES, e.t) and not typeIn(NAVAL_TYPES, e.t) then vehCount = vehCount + 1 end
+                if typeIn(NAVAL_COMBAT, e.t) then shipCount = shipCount + 1 end
                 if isCombatUnit(e) then combat=combat+1 end
             end
             if k.lastUnits > 0 and combat < k.lastUnits then k.lost = k.lost + (k.lastUnits - combat) end
@@ -2088,8 +2454,8 @@ function SmartAI.Update(frame)
                 if type(h.GetCredits) == "function" then local okC,c = pcall(h.GetCredits, h); if okC and type(c)=="number" then credits=c end end
                 local idlePct = 0
                 if k.wfTicks > 0 then idlePct = math.floor((k.wfIdle / k.wfTicks) * 100) end
-                dlog("KPI", frame, string.format("house=%s credits=%s harv=%d inf=%d veh=%d wf=%d ref=%d combat=%d lost=%d front=%d flank=%d air=%d kite=%d wfIdlePct=%d%%",
-                    hk, tostring(credits), harvCount, infCount, vehCount, wfCount, refCount, combat, k.lost, k.front, k.flank, k.air, k.kite, idlePct))
+                dlog("KPI", frame, string.format("house=%s credits=%s harv=%d inf=%d veh=%d ships=%d wf=%d ref=%d combat=%d lost=%d front=%d flank=%d air=%d naval=%d kite=%d zep=%d wfIdlePct=%d%%",
+                    hk, tostring(credits), harvCount, infCount, vehCount, shipCount, wfCount, refCount, combat, k.lost, k.front, k.flank, k.air, (k.naval or 0), k.kite, (k.zep or 0), idlePct))
                 k.lastKpi = frame
                 k.wfIdle = 0
                 k.wfTicks = 0

@@ -1,9 +1,9 @@
 {
   "id": "smart_ai",
   "name": "Smart AI Commander",
-  "version": "0.4.0-pressure",
+  "version": "0.4.1-air-naval",
   "author": "NiTeMind",
-  "description": "3-flank pressure + artillery kite (clean v3-pressure line)",
+  "description": "Aggressive 3-flank pressure + air/naval (ZEP push, compact sea flank) on clean v0.3.0 base.",
   "description_ru": "3-фланговое давление + кайт артиллерии (линия v3-pressure)",
   "conflicts": []
 }
