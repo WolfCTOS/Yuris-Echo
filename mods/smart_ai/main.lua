@@ -304,10 +304,10 @@ SmartAI.BuildDirector = (function()
 local bdState = {} -- house -> { last, idleLogged } construction decisions
 local BUILD_ENABLED = true
 local BUILD_DECIDE_EVERY = 300  -- one construction decision per house/10s
-local BUILD_POWER_MARGIN = 50   -- build power when output-drain below this
+local BUILD_POWER_MARGIN = 150  -- preventive power reserve (low power halves build speed)
 local BUILD_IDLE_LOG_EVERY = 1800
 
-local BUILD_POWER_TYPES = { "NAPOWR", "GAPOWR", "YAPOWR" }
+local BUILD_POWER_TYPES = { "NAPOWR", "GAPOWR", "YAPOWR", "NANRCT" }
 
 -- Role plan, top to bottom. "want" counts all candidate types together
 -- (a house with 2 refineries satisfies the refinery row). The same role
@@ -326,26 +326,29 @@ local BUILD_SW_TYPES = { "GAWEAT", "NAMISL", "YAPPET", "GACSPH", "NAIRON", "YAGN
 -- separate guard post, so it is intentionally not mapped here.
 
 local BUILD_PLAN = {
+    -- Opening: fast WF1
     { role = "power",    want = 1, types = BUILD_POWER_TYPES },
-    { role = "barracks", want = 1, types = { "NAHAND", "GAPILE", "YABRCK" } },
     { role = "refinery", want = 1, types = { "NAREFN", "GAREFN", "YAREFN", "SMIN" } },
+    { role = "barracks", want = 1, types = { "NAHAND", "GAPILE", "YABRCK" } },
     { role = "war",      want = 1, types = { "NAWEAP", "GAWEAP", "YAWEAP" } },
+    -- Mid
     { role = "refinery", want = 2, types = { "NAREFN", "GAREFN", "YAREFN", "SMIN" } },
     { role = "power",    want = 2, types = BUILD_POWER_TYPES },
-    { role = "barracks", want = 2, types = { "NAHAND", "GAPILE", "YABRCK" } },
     { role = "radar",    want = 1, types = { "NARADR", "GAAIRC", "NAPSIS" } },
     { role = "war",      want = 2, types = { "NAWEAP", "GAWEAP", "YAWEAP" } },
-    { role = "refinery", want = 3, types = { "NAREFN", "GAREFN", "YAREFN", "SMIN" } },
-    { role = "power",    want = 3, types = BUILD_POWER_TYPES },
+    { role = "defense",  want = 2, types = { "TESLA", "ATESLA", "GAPILL", "NALASR", "NAFLAK", "YAGGUN" } },
     { role = "tech",     want = 1, types = { "NATECH", "GATECH", "YATECH" } },
-    { role = "war",      want = 3, types = { "NAWEAP", "GAWEAP", "YAWEAP" } },
-    { role = "refinery", want = 4, types = { "NAREFN", "GAREFN", "YAREFN", "SMIN" } },
-    { role = "power",    want = 4, types = BUILD_POWER_TYPES },
+    -- Post-Lab: power stability + attacking SW early
+    { role = "power",    want = 3, types = { "NANRCT", "NAPOWR", "GAPOWR", "YAPOWR" } },
     { role = "superweapon", want = 1, types = BUILD_SW_TYPES },
-    { role = "defense",  want = 2, types = { "NALASR", "GAPILL", "YAGGUN", "NASAM", "NAFLAK" } },
+    { role = "war",      want = 3, types = { "NAWEAP", "GAWEAP", "YAWEAP" } },
+    { role = "defense",  want = 4, types = { "TESLA", "ATESLA", "GAPILL", "NALASR", "NAFLAK", "YAGGUN", "GTGCAN" } },
+    { role = "refinery", want = 3, types = { "NAREFN", "GAREFN", "YAREFN", "SMIN" } },
     { role = "superweapon", want = 2, types = BUILD_SW_TYPES },
-    { role = "power",    want = 6, types = BUILD_POWER_TYPES },
-    { role = "defense",  want = 6, types = { "NALASR", "GAPILL", "YAGGUN", "NASAM", "NAFLAK", "TESLA", "ATESLA", "GTGCAN" } },
+    { role = "refinery", want = 4, types = { "NAREFN", "GAREFN", "YAREFN", "SMIN" } },
+    { role = "power",    want = 5, types = { "NANRCT", "NAPOWR", "GAPOWR", "YAPOWR" } },
+    { role = "defense",  want = 8, types = { "TESLA", "ATESLA", "GAPILL", "NALASR", "NAFLAK", "YAGGUN", "GTGCAN", "NASAM" } },
+    { role = "barracks", want = 2, types = { "NAHAND", "GAPILE", "YABRCK" } },
     { role = "refinery", want = 5, types = { "NAREFN", "GAREFN", "YAREFN", "SMIN" } },
 }
 
@@ -853,15 +856,16 @@ local function pdPickRoundRobin(list, counts, buildable, caps, rrKey, st)
     return nil
 end
 
-local function pickVehicle(counts, buildable, st, hasLab, hasRadar, refCount)
+local function pickVehicle(counts, buildable, st, hasLab, hasRadar, refCount, credits)
     refCount = refCount or 1
+    credits = credits or -1
+    local richForT3 = (credits < 0) or (credits >= 1500)
     local harvN = (counts.HARV or 0) + (counts.CMIN or 0) + (counts.SMIN or 0)
     local targetHarv = math.min(6, math.max(2, refCount * 2))
 
-    local tankN = pdCount(counts, {"HTNK","MTNK","LTNK","YTNK","TTNK","APOC","BFRT","AM1","AM2","CLG1","CLG2","ULASHER","MGTK"})
+    local tankN = pdCount(counts, {"HTNK","MTNK","LTNK","YTNK","TTNK","APOC","BFRT","AM1","AM2","CLG1","CLG2","ULASHER","MGTK","DISK"})
     local aaN = pdCount(counts, {"HTK","FV","YTNK"})
-    -- Raider count must include HTK/FV/YTNK too, otherwise cheap AA floods raider branch forever.
-    local raiderN = pdCount(counts, {"FV","HTK","HUMVEE","MTNK","LTNK","ULASHER","YTNK","AM1","CLG1","MGTK"})
+    local raiderN = pdCount(counts, {"FV","HTK","HUMVEE","MTNK","LTNK","ULASHER","YTNK","AM1","CLG1","MGTK","DISK"})
     local artyN = pdCount(counts, {"V3","SREF","MIND","SCHP"})
     local zepN = counts.ZEP or 0
     local schpN = counts.SCHP or 0
@@ -879,7 +883,63 @@ local function pickVehicle(counts, buildable, st, hasLab, hasRadar, refCount)
     -- Hard caps prevent one cheap type from monopolizing the queue.
     local caps = { BFRT=2, ZEP=3, SCHP=3, DTRUCK=2, HTK=4, FV=5, HUMVEE=4 }
 
-    -- Soft AA floor (small), never monopolize.
+    -- Post-Lab: do NOT fall back to T1 tank floor. Go T3 + arty + airwf immediately.
+    if hasLab and richForT3 then
+        local realRaiderN = pdCount(counts, {"HUMVEE","LTNK","ULASHER","AM1","CLG1","MGTK","FV","YTNK","DISK"})
+        -- keep small AA floor
+        local aaWant = (tankN >= 10) and 2 or 1
+        if aaN < aaWant and aaN < 4 then
+            local t = pdPickRoundRobin({"HTK","FV","YTNK"}, counts, buildable, caps, "aa", st)
+            if t then st.combatSinceHarv = st.combatSinceHarv + 1; return t, "aa" end
+        end
+        -- ensure some arty exists
+        if artyN < 2 then
+            local t = pdPickRoundRobin({"V3","SREF","MIND","SCHP"}, counts, buildable, caps, "arty", st)
+            if t then st.combatSinceHarv = st.combatSinceHarv + 1; return t, "arty" end
+        end
+        st.roleRR = (st.roleRR or 0) + 1
+        local roles = {}
+        local function addRole(name, weight) for i=1,weight do roles[#roles+1]=name end end
+        addRole("t3", 5)
+        addRole("arty", (artyN < 4) and 4 or 2)
+        addRole("airwf", ((zepN+schpN) < 4) and 3 or 1)
+        addRole("tank", 2)
+        addRole("raider", (realRaiderN < 4) and 2 or 1)
+        local role = roles[((st.roleRR - 1) % #roles) + 1] or "t3"
+        local function pickRole(r)
+            if r == "arty" then
+                return pdPickRoundRobin({"V3","SREF","MIND","SCHP"}, counts, buildable, caps, "arty", st), "arty"
+            end
+            if r == "airwf" then
+                return pdPickRoundRobin({"ZEP","SCHP"}, counts, buildable, caps, "airwf", st), "airwf"
+            end
+            if r == "raider" then
+                return pdPickRoundRobin({"HUMVEE","LTNK","ULASHER","AM1","CLG1","FV","MGTK","YTNK","DISK","HTK"}, counts, buildable, caps, "raider", st), "raider"
+            end
+            if r == "tank" then
+                return pdPickRoundRobin({"HTNK","MTNK","TTNK","AM1","CLG1","YTNK","ULASHER","MGTK"}, counts, buildable, caps, "tank", st), "tank"
+            end
+            -- t3
+            return pdPickRoundRobin({"APOC","AM2","CLG2","SREF","MGTK","V3","MIND","TTNK","ULASHER","ZEP","SCHP","HTNK","DISK","BFRT"}, counts, buildable, caps, "t3", st), "t3"
+        end
+        local t, rr = pickRole(role)
+        if t then st.combatSinceHarv = st.combatSinceHarv + 1; return t, rr end
+        for _, r in ipairs({"t3","arty","airwf","tank","raider"}) do
+            t, rr = pickRole(r)
+            if t then st.combatSinceHarv = st.combatSinceHarv + 1; return t, rr end
+        end
+        -- last resort: any combat
+        local tt = pdPickRoundRobin({"APOC","V3","SCHP","ZEP","HTNK","SREF","MGTK","AM2","CLG2","MIND","ULASHER","YTNK","DISK","HTK","FV"}, counts, buildable, caps, "fallback", st)
+        if tt then st.combatSinceHarv = st.combatSinceHarv + 1; return tt, "fallback" end
+        if needHarv then
+            tt = pdPickRoundRobin({"HARV","CMIN","SMIN"}, counts, buildable, {HARV=6,CMIN=6,SMIN=2}, "harv_fallback", st)
+            if tt then st.combatSinceHarv = 0; return tt, "harv" end
+        end
+        return nil, nil
+    end
+
+    -- Pre-Lab branch (no Lab / no money for T3 push)
+    local realRaiderN = pdCount(counts, {"HUMVEE","LTNK","ULASHER","AM1","CLG1","MGTK","FV","YTNK","DISK"})
     local aaWant = 1
     if tankN >= 5 then aaWant = 2 end
     if tankN >= 12 then aaWant = 3 end
@@ -890,69 +950,50 @@ local function pickVehicle(counts, buildable, st, hasLab, hasRadar, refCount)
         if t then st.combatSinceHarv = st.combatSinceHarv + 1; return t, "aa" end
     end
 
-    -- Basic combat tanks from first WF (guarantee HTNK line before Lab).
-    local basicTanks = {"HTNK","MTNK","YTNK","LTNK","ULASHER","AM1","CLG1","TTNK","MGTK"}
+    local basicTanks = {"HTNK","MTNK","YTNK","LTNK","ULASHER","AM1","CLG1","TTNK","MGTK","DISK"}
     if tankN < 4 then
         local t = pdPickRoundRobin(basicTanks, counts, buildable, caps, "tank_early", st)
         if t then st.combatSinceHarv = st.combatSinceHarv + 1; return t, "tank" end
     end
 
-    -- Raiders minimum for flank/cover (real raiders, not just HTK).
-    local realRaiderN = pdCount(counts, {"HUMVEE","LTNK","ULASHER","AM1","CLG1","MGTK","FV"})
     if realRaiderN < 2 then
-        local t = pdPickRoundRobin({"HUMVEE","LTNK","ULASHER","AM1","CLG1","FV","MGTK","YTNK"}, counts, buildable, caps, "raider", st)
+        local t = pdPickRoundRobin({"HUMVEE","LTNK","ULASHER","AM1","CLG1","FV","MGTK","YTNK","DISK"}, counts, buildable, caps, "raider", st)
         if t then st.combatSinceHarv = st.combatSinceHarv + 1; return t, "raider" end
     end
 
-    -- Artillery/T3 gate.
     local artyAllowed = hasLab or hasRadar
-    local t3Allowed = hasLab
     if artyAllowed and artyN < 2 then
         local t = pdPickRoundRobin({"V3","SREF","MIND","SCHP"}, counts, buildable, caps, "arty", st)
         if t then st.combatSinceHarv = st.combatSinceHarv + 1; return t, "arty" end
     end
 
-    -- Mixed rotation.
     st.roleRR = (st.roleRR or 0) + 1
     local roles = {}
     local function addRole(name, weight) for i=1,weight do roles[#roles+1]=name end end
-    addRole("tank", 4)
+    addRole("tank", 5)
     addRole("raider", (realRaiderN < 5) and 2 or 1)
     if artyAllowed then addRole("arty", (artyN < 4) and 3 or 2) end
-    if t3Allowed then addRole("t3", 5) end
-    if t3Allowed then addRole("airwf", ((zepN+schpN) < 4) and 2 or 1) end
-    addRole("tank", 1)
+    addRole("tank", 2)
     local role = roles[((st.roleRR - 1) % #roles) + 1] or "tank"
-
     local function pickRole(r)
         if r == "arty" and artyAllowed then
             return pdPickRoundRobin({"V3","SREF","MIND","SCHP"}, counts, buildable, caps, "arty", st), "arty"
         end
         if r == "raider" then
-            return pdPickRoundRobin({"HUMVEE","LTNK","ULASHER","AM1","CLG1","FV","MGTK","YTNK","HTK"}, counts, buildable, caps, "raider", st), "raider"
-        end
-        if r == "t3" and t3Allowed then
-            return pdPickRoundRobin({"APOC","AM2","CLG2","SREF","MGTK","V3","MIND","HTNK","TTNK","BFRT","ULASHER","ZEP","SCHP"}, counts, buildable, caps, "t3", st), "t3"
-        end
-        if r == "airwf" and t3Allowed then
-            return pdPickRoundRobin({"ZEP","SCHP"}, counts, buildable, caps, "airwf", st), "airwf"
+            return pdPickRoundRobin({"HUMVEE","LTNK","ULASHER","AM1","CLG1","FV","MGTK","YTNK","DISK","HTK"}, counts, buildable, caps, "raider", st), "raider"
         end
         return pdPickRoundRobin(basicTanks, counts, buildable, caps, "tank", st), "tank"
     end
-
     local t, rr = pickRole(role)
     if t then st.combatSinceHarv = st.combatSinceHarv + 1; return t, rr end
-    for _, r in ipairs({"tank","raider","arty","t3","airwf"}) do
+    for _, r in ipairs({"tank","raider","arty"}) do
         t, rr = pickRole(r)
         if t then st.combatSinceHarv = st.combatSinceHarv + 1; return t, rr end
     end
-    -- last resort: any known combat vehicle (never block factory)
-    for _, listName in ipairs({basicTanks, {"V3","SREF","MIND","SCHP","APOC","AM2","CLG2","ZEP","SCHP","HTK","FV"}}) do
-        local tt = pdPickRoundRobin(listName, counts, buildable, caps, "fallback", st)
-        if tt then st.combatSinceHarv = st.combatSinceHarv + 1; return tt, "fallback" end
-    end
+    local tt = pdPickRoundRobin({"HTNK","MTNK","V3","SREF","HTK","FV","LTNK","YTNK","ULASHER","MGTK","DISK"}, counts, buildable, caps, "fallback", st)
+    if tt then st.combatSinceHarv = st.combatSinceHarv + 1; return tt, "fallback" end
     if needHarv then
-        local tt = pdPickRoundRobin({"HARV","CMIN","SMIN"}, counts, buildable, {HARV=6,CMIN=6,SMIN=2}, "harv_fallback", st)
+        tt = pdPickRoundRobin({"HARV","CMIN","SMIN"}, counts, buildable, {HARV=6,CMIN=6,SMIN=2}, "harv_fallback", st)
         if tt then st.combatSinceHarv = 0; return tt, "harv" end
     end
     return nil, nil
@@ -1015,7 +1056,9 @@ local function productionDirectorTick(frame, aiHouses, units, buildings)
                     end
                 end
 
-                local pick, role = pickVehicle(counts, buildable, st, hasLab, hasRadar, refCount)
+                local credits = -1
+                if type(h.GetCredits) == "function" then local okC,c=pcall(h.GetCredits,h); if okC and type(c)=="number" then credits=c end end
+                local pick, role = pickVehicle(counts, buildable, st, hasLab, hasRadar, refCount, credits)
                 if pick then
                     local okQ, queued = pcall(AI.BeginUnitProduction, h, pick)
                     if okQ and queued == true then
@@ -1700,7 +1743,7 @@ function SmartAI.Update(frame)
                 end
             end
             local needVeh = 6
-            if combatVehTotal >= 14 then needVeh = 10 end
+            if combatVehTotal >= 14 then needVeh = 8 end
             local timedOut = (frame - (st.frontGatherStart or frame)) >= FRONT_TIMEOUT
             local ready = vehAlive >= needVeh
             if timedOut and vehAlive < 4 then
@@ -1739,18 +1782,37 @@ function SmartAI.Update(frame)
         st.flank = cleanDeadPool(st.flank, byId)
         markAssigned(assigned, st.flank)
         if st.nextFlankAt == 0 then st.nextFlankAt = frame + 900 end
-        -- phase 2: if we have active flank group in waypoint phase, monitor it
+
+        -- reset stuck/empty flank
+        if (st.flankPhase == "waypoint" or st.flankPhase == "attack") then
+            local flankAge = frame - (st.flankStart or frame)
+            if #st.flank == 0 or flankAge > 1200 then
+                st.flank = {}
+                st.flankPhase = nil
+                st.flankWaypoint = nil
+                st.flankTargetId = nil
+                st.flankTargetPos = nil
+            end
+        end
+
+        -- phase 2: waypoint -> attack
         if st.flankPhase == "waypoint" and #st.flank > 0 then
             local cx,cy = centroid(poolMembers(st.flank, byId))
             if cx and st.flankWaypoint then
                 local d = math.sqrt(dist2(cx,cy, st.flankWaypoint.x, st.flankWaypoint.y))
                 local prev = st.flankWpDist or d
-                local stuck = (frame - (st.flankWpIssued or frame)) >= 300
+                local age = frame - (st.flankWpIssued or frame)
+                local stuck = age >= 240
+                local near = d <= 10
                 local noProgress = d >= prev - 1
                 st.flankWpDist = d
-                if d <= 8 or stuck or (noProgress and (frame - (st.flankWpIssued or frame)) >= 180) then
+                if near or stuck or (noProgress and age >= 180) then
                     local tgt = st.flankTargetId and byId[st.flankTargetId] or nil
                     local tx,ty = st.flankTargetPos and st.flankTargetPos.x or nil, st.flankTargetPos and st.flankTargetPos.y or nil
+                    if (not tgt) or (not tx) then
+                        local t2, tx2, ty2, why2 = chooseFlankTarget(enemyB, enemyU, ex or 0, ey or 0)
+                        tgt, tx, ty = t2, tx2, ty2
+                    end
                     local sent = 0
                     for _, id in ipairs(st.flank) do
                         local e = byId[id]
@@ -1762,14 +1824,14 @@ function SmartAI.Update(frame)
                         end
                     end
                     st.flankPhase = "attack"
-                    dlog("FLANK_ATTACK", frame, string.format("house=%s sent=%d reason=%s dist=%.1f", hk, sent, (d<=8 and "arrived" or (stuck and "timeout" or "no_progress")), d))
+                    dlog("FLANK_ATTACK", frame, string.format("house=%s sent=%d reason=%s dist=%.1f", hk, sent, (near and "arrived" or (stuck and "timeout" or "no_progress")), d))
                 end
             else
                 st.flankPhase = "attack"
             end
         end
 
-        if frame >= (st.nextFlankAt or 0) and (st.flankPhase ~= "waypoint") and combatVehTotal >= 6 then
+        if frame >= (st.nextFlankAt or 0) and (st.flankPhase ~= "waypoint") and combatVehTotal >= 5 then
             local candidates = {}
             for _, e in ipairs(ownU) do
                 -- No strict idle filter: allow moving/non-attacking mobile units not already assigned.
@@ -1784,7 +1846,7 @@ function SmartAI.Update(frame)
                 return (a.cost or 0) > (b.cost or 0)
             end)
             local chosen = {}
-            local flankNeed = (combatVehTotal >= 10) and 5 or 4
+            local flankNeed = (combatVehTotal >= 9) and 4 or 3
             if flankNeed > FLANK_MAX_UNITS then flankNeed = FLANK_MAX_UNITS end
             for i=1, math.min(FLANK_MAX_UNITS, #candidates) do
                 if #chosen >= flankNeed then break end
@@ -1803,6 +1865,7 @@ function SmartAI.Update(frame)
                         if okM then st.flank[#st.flank+1] = e.id; sent = sent + 1 end
                     end
                     st.lastFlank = frame
+                    st.flankStart = frame
                     st.nextFlankAt = frame + 900 + math.random(0, 300)
                     st.flankPhase = "waypoint"
                     st.flankWaypoint = {x=wx,y=wy}
@@ -1820,7 +1883,6 @@ function SmartAI.Update(frame)
             end
         end
         markAssigned(assigned, st.flank)
-
 
         -- Air Strike (vector 3)
         st.air = cleanDeadPool(st.air, byId)
