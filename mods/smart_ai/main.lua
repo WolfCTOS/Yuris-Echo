@@ -104,7 +104,8 @@ local GARRISON_TYPES = { BUNKER = true, NAPILL = true, GAPILL = true, NABNKR = t
 local DEFENSE_TYPES = { NALASR = true, NASAM = true, NAFLAK = true, TESLA = true, GAPILL = true, GTGCAN = true, ATESLA = true, GAGUN = true, CAHMG = true, NAPILL = true, NABNKR = true, YAGGUN = true, YAPSYT = true, BUNKER = true }
 
 local BUILD_POWER_TYPES = { "NAPOWR", "GAPOWR", "YAPOWR" }
-local BUILD_SW_TYPES = { "GACSPH", "NAIRON", "GAWEAT", "NAMISL", "YAPPET", "YAGNTC" }
+-- Attacking SW first so they can charge/fire during the match.
+local BUILD_SW_TYPES = { "GAWEAT", "NAMISL", "YAPPET", "GACSPH", "NAIRON", "YAGNTC" }
 
 local function typeIn(set, t)
     if not t or not set then return false end
@@ -317,7 +318,8 @@ local BUILD_POWER_TYPES = { "NAPOWR", "GAPOWR", "YAPOWR" }
 -- groups in buildEnsure (battle lab + CY); BuildLimit=1 per type in rules.
 -- Order mirrors vanilla AI priorities: Chronosphere / Iron Curtain
 -- (support SWs) first, then offensive Lightning Storm / Nuke / Dominator.
-local BUILD_SW_TYPES = { "GACSPH", "NAIRON", "GAWEAT", "NAMISL", "YAPPET", "YAGNTC" }
+-- Attacking SW first so they can charge/fire during the match.
+local BUILD_SW_TYPES = { "GAWEAT", "NAMISL", "YAPPET", "GACSPH", "NAIRON", "YAGNTC" }
 
 -- SuperClass type -> building that provides it (for squad assembly,
 -- step 3). Force Shield is granted by every battle lab and needs no
@@ -851,85 +853,107 @@ local function pdPickRoundRobin(list, counts, buildable, caps, rrKey, st)
     return nil
 end
 
-local function pickVehicle(counts, buildable, st, hasLabOrT3)
-    -- 1) Harvesters floor
+local function pickVehicle(counts, buildable, st, hasLab, hasRadar, refCount)
+    refCount = refCount or 1
     local harvN = (counts.HARV or 0) + (counts.CMIN or 0) + (counts.SMIN or 0)
-    if harvN < 6 then
-        local t = pdPickRoundRobin({"HARV","CMIN","SMIN"}, counts, buildable, {HARV=6,CMIN=6,SMIN=2}, "harv", st)
-        if t then return t, "harvester" end
-    end
+    local targetHarv = math.min(6, math.max(2, refCount * 2))
 
-    -- 2) Early baseline tanks / AA / raiders before full T3 mix
-    local tankN = pdCount(counts, {"HTNK","MTNK","LTNK","YTNK","TTNK","APOC","BFRT","AM1","AM2","CLG1","CLG2","ULASHER"})
+    local tankN = pdCount(counts, {"HTNK","MTNK","LTNK","YTNK","TTNK","APOC","BFRT","AM1","AM2","CLG1","CLG2","ULASHER","MGTK"})
     local aaN = pdCount(counts, {"HTK","FV","YTNK"})
-    local raiderN = pdCount(counts, {"FV","HUMVEE","LTNK","ULASHER","MTNK"})
+    -- Raider count must include HTK/FV/YTNK too, otherwise cheap AA floods raider branch forever.
+    local raiderN = pdCount(counts, {"FV","HTK","HUMVEE","MTNK","LTNK","ULASHER","YTNK","AM1","CLG1","MGTK"})
     local artyN = pdCount(counts, {"V3","SREF","MIND","SCHP"})
-    local bfrtN = counts.BFRT or 0
     local zepN = counts.ZEP or 0
     local schpN = counts.SCHP or 0
 
-    if aaN < 3 then
-        local t = pdPickRoundRobin({"HTK","FV","YTNK"}, counts, buildable, {HTK=6,FV=6,YTNK=6}, "aa", st)
-        if t then return t, "aa" end
+    st.combatSinceHarv = st.combatSinceHarv or 99
+
+    -- Harvester: tied to refinery count, never block army.
+    local needHarv = harvN < targetHarv
+    local harvAllowed = needHarv and (harvN < 2 or st.combatSinceHarv >= 2)
+    if harvAllowed then
+        local t = pdPickRoundRobin({"HARV","CMIN","SMIN"}, counts, buildable, {HARV=6,CMIN=6,SMIN=2}, "harv", st)
+        if t then st.combatSinceHarv = 0; return t, "harv" end
     end
 
-    if not hasLabOrT3 then
-        if tankN < 10 then
-            local t = pdPickRoundRobin({"HTNK","MTNK","LTNK","YTNK","TTNK"}, counts, buildable, nil, "early_tank", st)
-            if t then return t, "tank" end
-        end
-        local t = pdPickRoundRobin({"FV","LTNK","HUMVEE","HTNK","MTNK","YTNK"}, counts, buildable, nil, "early_mix", st)
-        if t then return t, "early_mix" end
-        return nil, nil
+    -- Hard caps prevent one cheap type from monopolizing the queue.
+    local caps = { BFRT=2, ZEP=3, SCHP=3, DTRUCK=2, HTK=4, FV=5, HUMVEE=4 }
+
+    -- Soft AA floor (small), never monopolize.
+    local aaWant = 1
+    if tankN >= 5 then aaWant = 2 end
+    if tankN >= 12 then aaWant = 3 end
+    if tankN >= 20 then aaWant = 4 end
+    local aaCapTotal = 6
+    if aaN < aaWant and aaN < aaCapTotal then
+        local t = pdPickRoundRobin({"HTK","FV","YTNK"}, counts, buildable, caps, "aa", st)
+        if t then st.combatSinceHarv = st.combatSinceHarv + 1; return t, "aa" end
     end
 
-    -- 3) Late/T3 mixed rotation with hard caps.
-    local caps = { BFRT=2, ZEP=3, SCHP=3, DTRUCK=2 }
-    -- Ensure minimum raiders for flank/cover
-    if raiderN < 4 then
-        local t = pdPickRoundRobin(VEH_RAIDER, counts, buildable, caps, "raider", st)
-        if t then return t, "raider" end
-    end
-    -- Ensure some artillery for kite/front (2-4)
-    if artyN < 2 then
-        local t = pdPickRoundRobin(VEH_ARTY, counts, buildable, caps, "arty", st)
-        if t then return t, "arty" end
-    end
-    -- Ensure AA floor
-    if aaN < 5 then
-        local t = pdPickRoundRobin({"HTK","FV","YTNK"}, counts, buildable, caps, "aa2", st)
-        if t then return t, "aa" end
+    -- Basic combat tanks from first WF (guarantee HTNK line before Lab).
+    local basicTanks = {"HTNK","MTNK","YTNK","LTNK","ULASHER","AM1","CLG1","TTNK","MGTK"}
+    if tankN < 4 then
+        local t = pdPickRoundRobin(basicTanks, counts, buildable, caps, "tank_early", st)
+        if t then st.combatSinceHarv = st.combatSinceHarv + 1; return t, "tank" end
     end
 
-    -- Weighted role rotation by deficits / buckets.
+    -- Raiders minimum for flank/cover (real raiders, not just HTK).
+    local realRaiderN = pdCount(counts, {"HUMVEE","LTNK","ULASHER","AM1","CLG1","MGTK","FV"})
+    if realRaiderN < 2 then
+        local t = pdPickRoundRobin({"HUMVEE","LTNK","ULASHER","AM1","CLG1","FV","MGTK","YTNK"}, counts, buildable, caps, "raider", st)
+        if t then st.combatSinceHarv = st.combatSinceHarv + 1; return t, "raider" end
+    end
+
+    -- Artillery/T3 gate.
+    local artyAllowed = hasLab or hasRadar
+    local t3Allowed = hasLab
+    if artyAllowed and artyN < 2 then
+        local t = pdPickRoundRobin({"V3","SREF","MIND","SCHP"}, counts, buildable, caps, "arty", st)
+        if t then st.combatSinceHarv = st.combatSinceHarv + 1; return t, "arty" end
+    end
+
+    -- Mixed rotation.
     st.roleRR = (st.roleRR or 0) + 1
     local roles = {}
     local function addRole(name, weight) for i=1,weight do roles[#roles+1]=name end end
-    addRole("tank", 5)
-    addRole("arty", (artyN < 4) and 3 or 1)
-    addRole("raider", (raiderN < 6) and 3 or 1)
-    addRole("airwf", ((zepN+schpN) < 4) and 2 or 1)
-    addRole("tank", 2)
+    addRole("tank", 4)
+    addRole("raider", (realRaiderN < 5) and 2 or 1)
+    if artyAllowed then addRole("arty", (artyN < 4) and 3 or 2) end
+    if t3Allowed then addRole("t3", 5) end
+    if t3Allowed then addRole("airwf", ((zepN+schpN) < 4) and 2 or 1) end
+    addRole("tank", 1)
     local role = roles[((st.roleRR - 1) % #roles) + 1] or "tank"
 
     local function pickRole(r)
-        if r == "arty" then return pdPickRoundRobin(VEH_ARTY, counts, buildable, caps, "arty", st), "arty" end
-        if r == "raider" then return pdPickRoundRobin(VEH_RAIDER, counts, buildable, caps, "raider", st), "raider" end
-        if r == "airwf" then return pdPickRoundRobin(VEH_AIRWF, counts, buildable, caps, "airwf", st), "airwf" end
-        return pdPickRoundRobin(VEH_T3, counts, buildable, caps, "tank", st), "tank"
+        if r == "arty" and artyAllowed then
+            return pdPickRoundRobin({"V3","SREF","MIND","SCHP"}, counts, buildable, caps, "arty", st), "arty"
+        end
+        if r == "raider" then
+            return pdPickRoundRobin({"HUMVEE","LTNK","ULASHER","AM1","CLG1","FV","MGTK","YTNK","HTK"}, counts, buildable, caps, "raider", st), "raider"
+        end
+        if r == "t3" and t3Allowed then
+            return pdPickRoundRobin({"APOC","AM2","CLG2","SREF","MGTK","V3","MIND","HTNK","TTNK","BFRT","ULASHER","ZEP","SCHP"}, counts, buildable, caps, "t3", st), "t3"
+        end
+        if r == "airwf" and t3Allowed then
+            return pdPickRoundRobin({"ZEP","SCHP"}, counts, buildable, caps, "airwf", st), "airwf"
+        end
+        return pdPickRoundRobin(basicTanks, counts, buildable, caps, "tank", st), "tank"
     end
 
     local t, rr = pickRole(role)
-    if t then return t, rr end
-    -- fallback: try other roles
-    for _, r in ipairs({"tank","arty","raider","airwf"}) do
+    if t then st.combatSinceHarv = st.combatSinceHarv + 1; return t, rr end
+    for _, r in ipairs({"tank","raider","arty","t3","airwf"}) do
         t, rr = pickRole(r)
-        if t then return t, rr end
+        if t then st.combatSinceHarv = st.combatSinceHarv + 1; return t, rr end
     end
-    -- last resort: any buildable vehicle from known lists
-    for _, listName in ipairs({VEH_T3,VEH_ARTY,VEH_RAIDER,VEH_AIRWF,{"HTNK","MTNK","LTNK","YTNK","FV","HTK","HUMVEE"}}) do
+    -- last resort: any known combat vehicle (never block factory)
+    for _, listName in ipairs({basicTanks, {"V3","SREF","MIND","SCHP","APOC","AM2","CLG2","ZEP","SCHP","HTK","FV"}}) do
         local tt = pdPickRoundRobin(listName, counts, buildable, caps, "fallback", st)
-        if tt then return tt, "fallback" end
+        if tt then st.combatSinceHarv = st.combatSinceHarv + 1; return tt, "fallback" end
+    end
+    if needHarv then
+        local tt = pdPickRoundRobin({"HARV","CMIN","SMIN"}, counts, buildable, {HARV=6,CMIN=6,SMIN=2}, "harv_fallback", st)
+        if tt then st.combatSinceHarv = 0; return tt, "harv" end
     end
     return nil, nil
 end
@@ -980,17 +1004,18 @@ local function productionDirectorTick(frame, aiHouses, units, buildings)
                 end
 
                 local hasLab = false
+                local hasRadar = false
+                local refCount = 0
                 for _, b in ipairs(buildings) do
-                    if b.oh == h then local bt=b.t; if bt=="GATECH" or bt=="NATECH" or bt=="YATECH" then hasLab=true; break end end
-                end
-                local t3Ready = hasLab
-                if not t3Ready then
-                    for _, t in ipairs({"APOC","BFRT","SREF","MIND","AM1","AM2","CLG1","CLG2","TTNK","V3","ZEP","SCHP","DTRUCK"}) do
-                        if buildable[t] then t3Ready = true; break end
+                    if b.oh == h then
+                        local bt=b.t
+                        if bt=="GATECH" or bt=="NATECH" or bt=="YATECH" then hasLab=true end
+                        if bt=="GAAIRC" or bt=="NARADR" or bt=="NAPSIS" or bt=="AMRADR" or bt=="GASPYSAT" or bt=="RADR" then hasRadar=true end
+                        if bt=="GAREFN" or bt=="NAREFN" or bt=="YAREFN" or bt=="SMIN" then refCount = refCount + 1 end
                     end
                 end
 
-                local pick, role = pickVehicle(counts, buildable, st, t3Ready)
+                local pick, role = pickVehicle(counts, buildable, st, hasLab, hasRadar, refCount)
                 if pick then
                     local okQ, queued = pcall(AI.BeginUnitProduction, h, pick)
                     if okQ and queued == true then
@@ -1549,9 +1574,12 @@ function SmartAI.Update(frame)
         local defenseR2 = (P.defenseR or DEFENSE_R) * (P.defenseR or DEFENSE_R)
         local defOrders = 0
         do
+            local DEF_IGNORE_THREATS = { SPYP=true, PDPLANE=true, CMISL=true, DMISL=true, ASW=true, BEAM=true }
             local threats = {}
             for _, en in ipairs(enemyU) do
-                if en.hasPos and isCombatUnit(en) then
+                local et = en.t
+                local ignoreThreat = DEF_IGNORE_THREATS[et] or typeIn(AIR_TYPES, et) or (en.kind == "aircraft")
+                if (not ignoreThreat) and en.hasPos and isCombatUnit(en) then
                     for _, b in ipairs(ownB) do
                         if b.hasPos and SmartAI.isCoreBaseBuilding(b, true) then
                             if dist2(en.x,en.y,b.x,b.y) <= defenseR2 then
@@ -1592,6 +1620,14 @@ function SmartAI.Update(frame)
         if not ownCx then ownCx, ownCy = centroid(ownB) end
         local ex,ey = centroid(enemyB)
         if not ex then ex,ey = centroid(enemyU) end
+
+        local combatVehTotal = 0
+        for _, e in ipairs(ownU) do
+            if isGroundCombat(e) and not isFrontArty(e) and not typeIn(HARVESTER_TYPES, e.t) then
+                combatVehTotal = combatVehTotal + 1
+            end
+        end
+        local reserveN = math.max(3, math.floor((combatVehTotal or 0) * 0.25))
 
         -- Front Push ("Molot"): uses remaining vehicles after flank reserve.
         st.front = cleanDeadPool(st.front, byId)
