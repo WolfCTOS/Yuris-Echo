@@ -493,7 +493,11 @@ local function buildDirectorTick(frame, aiHouses, units, buildings)
             end
 
             -- Refresh every scan: cheap flag, keeps the C++ TTL alive.
-            pcall(AI.SetConstructionControl, h, true)
+            -- Respect naval release window (lets engine init shipyard factory, see 0.6.1).
+            local pdst = pdState[h]
+            if not (pdst and pdst.navalReleaseUntil and frame < pdst.navalReleaseUntil) then
+                pcall(AI.SetConstructionControl, h, true)
+            end
 
             -- We replaced the vanilla base update: MCV deployment is ours now.
             local hasCY = false
@@ -963,7 +967,7 @@ local function pdPickRoundRobin(list, counts, buildable, caps, rrKey, st)
     return nil
 end
 
-local function pickVehicle(counts, buildable, st, hasLab, hasRadar, refCount, credits, antiSiege)
+local function pickVehicle(counts, buildable, st, hasLab, hasRadar, refCount, credits, antiSiege, antiPsi)
     refCount = refCount or 1
     credits = credits or -1
     local highCash = credits >= 25000
@@ -974,14 +978,19 @@ local function pickVehicle(counts, buildable, st, hasLab, hasRadar, refCount, cr
         targetHarv = math.min(6, math.max(2, refCount * 2))
     end
 
-    local tankN = pdCount(counts, {"HTNK","MTNK","LTNK","YTNK","TTNK","APOC","BFRT","AM1","AM2","CLG1","CLG2","ULASHER","MGTK","DISK"})
+    local tankN = pdCount(counts, {"HTNK","MTNK","LTNK","YTNK","TTNK","APOC","BFRT","AM1","AM2","CLG1","CLG2","ULASHER","MGTK","DISK","ROBO"})
     local aaN = pdCount(counts, {"HTK","FV","YTNK"})
-    local raiderN = pdCount(counts, {"FV","HTK","HUMVEE","MTNK","LTNK","ULASHER","YTNK","AM1","CLG1","MGTK","DISK"})
+    local raiderN = pdCount(counts, {"FV","HTK","HUMVEE","MTNK","LTNK","ULASHER","YTNK","AM1","CLG1","MGTK","DISK","ROBO"})
     local artyN = pdCount(counts, {"V3","SREF","MIND","SCHP"})
     local zepN = counts.ZEP or 0
     local schpN = counts.SCHP or 0
+    local roboN = counts.ROBO or 0
 
     st.combatSinceHarv = st.combatSinceHarv or 99
+
+    -- Hard caps prevent one cheap type from monopolizing the queue.
+    -- SREF/V3 capped like other glass-cannon arty to avoid 50% prism spam (mind-control fodder).
+    local caps = { BFRT=2, ZEP=5, SCHP=3, DISK=5, DTRUCK=2, HTK=4, FV=5, HUMVEE=4, SREF=4, V3=4, MIND=4, ROBO=6 }
 
     -- Harvester: tied to refinery count, never block army.
     local needHarv = harvN < targetHarv
@@ -991,22 +1000,24 @@ local function pickVehicle(counts, buildable, st, hasLab, hasRadar, refCount, cr
         if t then st.combatSinceHarv = 0; return t, "harv" end
     end
 
-    -- Hard caps prevent one cheap type from monopolizing the queue.
-    local caps = { BFRT=2, ZEP=5, SCHP=3, DISK=5, DTRUCK=2, HTK=4, FV=5, HUMVEE=4 }
-
     -- Post-Lab: do NOT fall back to T1 tank floor. Go T3 + arty + airwf immediately.
     if hasLab and richForT3 then
-        local realRaiderN = pdCount(counts, {"HUMVEE","LTNK","ULASHER","AM1","CLG1","MGTK","FV","YTNK","DISK"})
+        local realRaiderN = pdCount(counts, {"HUMVEE","LTNK","ULASHER","AM1","CLG1","MGTK","FV","YTNK","DISK","ROBO"})
         -- keep small AA floor
         local aaWant = (tankN >= 10) and 2 or 1
         if aaN < aaWant and aaN < 4 then
             local t = pdPickRoundRobin({"HTK","FV","YTNK"}, counts, buildable, caps, "aa", st)
             if t then st.combatSinceHarv = st.combatSinceHarv + 1; return t, "aa" end
         end
-        -- ensure some arty exists
+        -- ensure some arty exists (capped: SREF/V3 <= 4 to avoid prism/mind-control fodder)
         if artyN < 2 then
             local t = pdPickRoundRobin({"V3","SREF","MIND","SCHP"}, counts, buildable, caps, "arty", st)
             if t then st.combatSinceHarv = st.combatSinceHarv + 1; return t, "arty" end
+        end
+        -- Anti-psi (Yuri): Robot Tanks are immune to mind control; favour them and hard hitters.
+        if antiPsi and roboN < 4 then
+            local t = pdPickRoundRobin({"ROBO","AM2","CLG2","MGTK","APOC","HTNK","SCHP"}, counts, buildable, caps, "antipsi", st)
+            if t then st.combatSinceHarv = st.combatSinceHarv + 1; return t, "antipsi" end
         end
         -- Anti-siege/naval/air threat counter: prioritize flying/long-range.
         if antiSiege and (artyN < 3 or (zepN+schpN+(counts.DISK or 0)) < 2) then
@@ -1022,6 +1033,7 @@ local function pickVehicle(counts, buildable, st, hasLab, hasRadar, refCount, cr
         addRole("tank", antiSiege and 1 or 2)
         addRole("raider", (realRaiderN < 4) and 2 or 1)
         if antiSiege then addRole("arty", 3); addRole("airwf", 3) end
+        if antiPsi then addRole("tank", 4); addRole("t3", 2); addRole("raider", 1) end
         local role = roles[((st.roleRR - 1) % #roles) + 1] or "t3"
         local function pickRole(r)
             if r == "arty" then
@@ -1031,22 +1043,28 @@ local function pickVehicle(counts, buildable, st, hasLab, hasRadar, refCount, cr
                 return pdPickRoundRobin({"ZEP","SCHP","DISK"}, counts, buildable, caps, "airwf", st), "airwf"
             end
             if r == "raider" then
-                return pdPickRoundRobin({"HUMVEE","LTNK","ULASHER","AM1","CLG1","FV","MGTK","YTNK","DISK","HTK"}, counts, buildable, caps, "raider", st), "raider"
+                return pdPickRoundRobin({"HUMVEE","LTNK","ULASHER","AM1","CLG1","FV","MGTK","YTNK","DISK","ROBO","HTK"}, counts, buildable, caps, "raider", st), "raider"
             end
             if r == "tank" then
-                return pdPickRoundRobin({"HTNK","MTNK","TTNK","AM1","CLG1","YTNK","ULASHER","MGTK"}, counts, buildable, caps, "tank", st), "tank"
+                if antiPsi then
+                    return pdPickRoundRobin({"ROBO","HTNK","MTNK","TTNK","AM2","CLG2","AM1","CLG1","YTNK","ULASHER","MGTK"}, counts, buildable, caps, "tank_psi", st), "tank"
+                end
+                return pdPickRoundRobin({"HTNK","MTNK","TTNK","AM1","CLG1","YTNK","ULASHER","MGTK","ROBO"}, counts, buildable, caps, "tank", st), "tank"
             end
             -- t3
-            return pdPickRoundRobin({"APOC","AM2","CLG2","SREF","MGTK","V3","MIND","TTNK","ULASHER","ZEP","SCHP","HTNK","DISK","BFRT"}, counts, buildable, caps, "t3", st), "t3"
+            if antiPsi then
+                return pdPickRoundRobin({"ROBO","APOC","AM2","CLG2","MGTK","HTNK","SREF","TTNK","ULASHER","ZEP","SCHP","DISK","BFRT","V3","MIND"}, counts, buildable, caps, "t3_psi", st), "t3"
+            end
+            return pdPickRoundRobin({"APOC","AM2","CLG2","SREF","MGTK","V3","MIND","TTNK","ULASHER","ZEP","SCHP","HTNK","DISK","BFRT","ROBO"}, counts, buildable, caps, "t3", st), "t3"
         end
         local t, rr = pickRole(role)
         if t then st.combatSinceHarv = st.combatSinceHarv + 1; return t, rr end
-        for _, r in ipairs({"t3","arty","airwf","tank","raider"}) do
+        for _, r in ipairs({"t3","tank","arty","airwf","raider"}) do
             t, rr = pickRole(r)
             if t then st.combatSinceHarv = st.combatSinceHarv + 1; return t, rr end
         end
         -- last resort: any combat
-        local tt = pdPickRoundRobin({"APOC","V3","SCHP","ZEP","HTNK","SREF","MGTK","AM2","CLG2","MIND","ULASHER","YTNK","DISK","HTK","FV"}, counts, buildable, caps, "fallback", st)
+        local tt = pdPickRoundRobin({"APOC","V3","SCHP","ZEP","HTNK","SREF","MGTK","AM2","CLG2","MIND","ULASHER","YTNK","DISK","HTK","FV","ROBO"}, counts, buildable, caps, "fallback", st)
         if tt then st.combatSinceHarv = st.combatSinceHarv + 1; return tt, "fallback" end
         if needHarv then
             tt = pdPickRoundRobin({"HARV","CMIN","SMIN"}, counts, buildable, {HARV=6,CMIN=6,SMIN=2}, "harv_fallback", st)
@@ -1133,7 +1151,10 @@ local function productionDirectorTick(frame, aiHouses, units, buildings)
             pdState[h] = st
         end
 
-        pcall(AI.SetConstructionControl, h, true)
+        -- Brief release window lets engine initialize shipyard factory (factory=0x0 fix, see 0.6.1).
+        if not (st.navalReleaseUntil and frame < st.navalReleaseUntil) then
+            pcall(AI.SetConstructionControl, h, true)
+        end
 
         -- VEHICLES
         if frame - (st.last or 0) >= PD_DECIDE_EVERY then
@@ -1178,7 +1199,8 @@ local function productionDirectorTick(frame, aiHouses, units, buildings)
                 local hk = tostring(safeName(h) or "house")
                 local atkSt = SmartAI._atk and SmartAI._atk[hk] or nil
                 local antiSiege = atkSt and (atkSt.needAntiSiegeUntil or 0) >= frame
-                local pick, role = pickVehicle(counts, buildable, st, hasLab, hasRadar, refCount, credits, antiSiege)
+                local antiPsi = atkSt and (atkSt.needAntiPsiUntil or 0) >= frame
+                local pick, role = pickVehicle(counts, buildable, st, hasLab, hasRadar, refCount, credits, antiSiege, antiPsi)
                 if pick then
                     local okQ, queued = pcall(AI.BeginUnitProduction, h, pick)
                     if okQ and queued == true then
@@ -1227,6 +1249,9 @@ local function productionDirectorTick(frame, aiHouses, units, buildings)
                 if totalInf < 20 then
                     st.lastEngineerOrder = st.lastEngineerOrder or -99999
                     st.heroOrder = st.heroOrder or {}
+                    local hk = tostring(safeName(h) or "house")
+                    local atkSt = SmartAI._atk and SmartAI._atk[hk] or nil
+                    local antiPsi = atkSt and (atkSt.needAntiPsiUntil or 0) >= frame
                     local engCooldown = (frame - st.lastEngineerOrder) < 1800
                     local pendingInf = st.pendingInf or {}
                     local function pendingCount(t) return (pendingInf[t] and frame - pendingInf[t] < 1800) and 1 or 0 end
@@ -1235,6 +1260,8 @@ local function productionDirectorTick(frame, aiHouses, units, buildings)
                     end
                     if basic >= 12 then for _,t in ipairs({"E1","E2","INIT","CONS","FLAKT"}) do buildableI[t]=nil end end
                     if spec >= 6 then for _,t in ipairs({"SHK","IVAN","DESO","GGI","LUNR"}) do buildableI[t]=nil end end
+                    local snipeN = (countsI.SNIPE or 0)
+                    if (not antiPsi) or snipeN >= 4 then buildableI["SNIPE"] = nil end
                     -- Heroes: max 1 alive per type + cooldown 2400f + pending guard.
                     for _,t in ipairs({"TANY","BORIS","YURI","YURIPR"}) do
                         local lastH = st.heroOrder[t] or -99999
@@ -1247,6 +1274,9 @@ local function productionDirectorTick(frame, aiHouses, units, buildings)
                         { role="special",  want=6,  types={"SHK","IVAN","DESO","GGI","LUNR"} },
                         { role="hero",     want=1,  types={"TANY","BORIS","YURI","YURIPR"} },
                     }
+                    if antiPsi and snipeN < 4 and buildableI["SNIPE"] then
+                        table.insert(infPlanCapped, 2, { role="sniper", want=4, types={"SNIPE"} })
+                    end
                     for _, item in ipairs(infPlanCapped) do
                         local n = pdCount(countsI, item.types)
                         if n < item.want then
@@ -1308,7 +1338,8 @@ local function productionDirectorTick(frame, aiHouses, units, buildings)
                 if b.oh == h and typeIn(NAVAL_YARD_TYPES, b.t) then hasYardN = true break end
             end
             if hasYardN and type(AI.QueueUnit) == "function" and type(AI.GetBuildableUnits) == "function"
-                and frame - (st.lastNaval or 0) >= 240 then
+                and frame - (st.lastNaval or 0) >= 240
+                and not (st.navalQueueDisabledUntil and frame < st.navalQueueDisabledUntil) then
                 st.lastNaval = frame
                 st.pendingNaval = st.pendingNaval or {}
                 local nCounts, ownShips = {}, 0
@@ -1379,10 +1410,22 @@ local function productionDirectorTick(frame, aiHouses, units, buildings)
                     local okQ, q = pcall(AI.QueueUnit, h, pickN)
                     if okQ and q == true then
                         st.pendingNaval[pickN] = frame
+                        st.navalRejectStreak = 0
                         local hkN = tostring(safeName(h) or "house")
                         local kpiN = SmartAI._kpi and SmartAI._kpi[hkN]
                         if kpiN then kpiN.navalQueued = (kpiN.navalQueued or 0) + 1 end
                         dlog("NAVAL_QUEUE", frame, string.format("house=%s role=%s type=%s ownShips=%d eShips=%d eYards=%d escort=%d/%d siege=%d/%d", tostring(safeName(h)), tostring(roleN), tostring(pickN), ownShips, eShips, eYards, escortN, escortWant, siegeN, siegeWant))
+                    else
+                        st.navalRejectStreak = (st.navalRejectStreak or 0) + 1
+                        if st.navalRejectStreak >= 3 then
+                            st.navalQueueDisabledUntil = frame + 9000
+                            -- Release control briefly so engine can initialize shipyard Primary_ForShips
+                            -- (factory=0x0 rejection fix; mirrors 0.6.1 "release window" idea).
+                            st.navalReleaseUntil = frame + 300
+                            pcall(AI.SetConstructionControl, h, false)
+                            dlog("NAVAL_RELEASE", frame, string.format("house=%s type=%s streak=%d disableUntil=%d", tostring(safeName(h)), tostring(pickN), st.navalRejectStreak, st.navalQueueDisabledUntil))
+                            st.navalRejectStreak = 0
+                        end
                     end
                 end
             end
@@ -1828,14 +1871,20 @@ function SmartAI.Update(frame)
         -- Takes ONLY free units, never cancels front/flank/air groups.
         local defenseR2 = (P.defenseR or DEFENSE_R) * (P.defenseR or DEFENSE_R)
         local defOrders = 0
+        local defenseEvery = (P.defenseEvery or 120)
+        if frame - (st.lastDefense or -99999) >= defenseEvery then
+            st.lastDefense = frame
         do
             local DEF_IGNORE_THREATS = { SPYP=true, PDPLANE=true, CMISL=true, DMISL=true, ASW=true, BEAM=true }
             local SIEGE_NAVAL_THREATS = { SDREAD=true, ADREAD=true, DLPH=true, DEST=true, AEGIS=true, SUB=true, V3=true, SREF=true, APOC=true, GHOST=true, BORA=true, SUBM=true, HYD=true, SQD=true }
+            local PSI_THREATS = { MIND=true, YURI=true, YURIPR=true, BRUTE=true, YAPSYT=true, YURIX=true, PTROOP=true }
             local threats = {}
             st.needAntiSiegeUntil = st.needAntiSiegeUntil or 0
+            st.needAntiPsiUntil = st.needAntiPsiUntil or 0
             for _, en in ipairs(enemyU) do
                 local et = en.t
                 if SIEGE_NAVAL_THREATS[et] then st.needAntiSiegeUntil = frame + 3600 end
+                if PSI_THREATS[et] then st.needAntiPsiUntil = frame + 3600 end
                 local ignoreThreat = DEF_IGNORE_THREATS[et] or typeIn(AIR_TYPES, et) or (en.kind == "aircraft")
                 if (not ignoreThreat) and en.hasPos and isCombatUnit(en) then
                     for _, b in ipairs(ownB) do
@@ -1845,6 +1894,15 @@ function SmartAI.Update(frame)
                                 break
                             end
                         end
+                    end
+                end
+            end
+            if (st.needAntiPsiUntil or 0) < frame then
+                for _, b in ipairs(enemyB) do
+                    local bt = b.t
+                    if bt == "YAPSYT" or bt == "YABRCK" or bt == "YATECH" then
+                        st.needAntiPsiUntil = frame + 3600
+                        break
                     end
                 end
             end
@@ -1871,6 +1929,7 @@ function SmartAI.Update(frame)
                     dlog("DEFENSE", frame, string.format("house=%s threat=%s sent=%d", hk, tostring(threat.t), defOrders))
                 end
             end
+        end
         end
 
         -- === ATTACK DIRECTOR (3 vectors) ===
@@ -2176,6 +2235,8 @@ function SmartAI.Update(frame)
         end
 
         -- Heavy air: ZEP/SCHP/DISK. No 900f pause; retarget idle every ~180f.
+        if frame - (st.lastHeavyAirCmd or -99999) >= 30 then
+            st.lastHeavyAirCmd = frame
         do
             local function heavyTargetFor(e)
                 -- SCHP/ZEP can prioritize enemy ships threatening own base.
@@ -2231,6 +2292,7 @@ function SmartAI.Update(frame)
                 getKpi(hk).air = getKpi(hk).air + 1
                 dlog("AIR_LAUNCH", frame, string.format("house=%s kind=heavy sent=%d zepCount=%d", hk, sentH, zepCount))
             end
+        end
         end
         markAssigned(assigned, st.air)
 
