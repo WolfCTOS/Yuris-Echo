@@ -1,25 +1,24 @@
-# Мгновенное поражение ИИ в скирмише: конфликт `Name=` и ID страны в `Owner=`
+# Instant win / AI has no base in skirmish: country `Name=` clashes with ID in `Owner=`
 
-- **Статус:** причина найдена, фикс проверен (30.12.2026)
-- **Симптом:** матч начинается и сразу заканчивается победой; у ИИ нет базы и юнитов
-- **Файлы:** `rulesmd.ini`, `RULES_CNCNET.INI`
-- **Проверено на:** Ares 3.0p1, Phobos 0.4.0.2, `CnCNet-Spawner.dll` 0.0.0.17 (regular), карта `[2] A Hill Between`
+- **Status:** root cause found, fix verified (2026-12-30)
+- **Symptom:** the match starts and ends at once with a win; the AI has no base and no units
+- **Files:** `rulesmd.ini`, `RULES_CNCNET.INI`
+- **Verified on:** Ares 3.0p1, Phobos 0.4.0.2, `CnCNet-Spawner.dll` 0.0.0.17 (regular), map `[2] A Hill Between`
 
-## Коротко
+## Short version
 
-В `rulesmd.ini` у страны `[Americans]` стояло `Name=Alliance`. Движок при разборе
-`Owner=` ищет имя страны по полю `Name=` раньше, чем по ID. Поэтому слово
-`Alliance` в строках `Owner=...Alliance` превращалось в бит страны `Americans`,
-а страна `Alliance` не получала ни одного типа юнита. Генерация стартовых
-юнитов для дома 0 (`Alliance`) возвращала `false`, и цикл обрывался до дома ИИ:
-у ИИ не появлялось ни базы, ни юнитов, и движок объявлял его побеждённым на
-кадре 1.
+In `rulesmd.ini`, country `[Americans]` had `Name=Alliance`. When the engine parses
+`Owner=`, it looks up a country by its `Name=` field before its ID. So the word
+`Alliance` in `Owner=...Alliance` became the country bit for `Americans`, and the
+`Alliance` country got no unit types at all. Starting unit generation for house 0
+(`Alliance`) returned `false`, and the loop stopped before the AI house: the AI
+got no base and no units, and the engine marked it defeated on frame 1.
 
-Фикс: вернуть `[Americans]` не пересекающееся с ID имя (`Name=America`).
+Fix: give `[Americans]` a `Name=` that does not clash with an ID (`Name=America`).
 
-## Симптом в логах
+## Symptom in the logs
 
-`debug/debug.log` (падение):
+`debug/debug.log` (failure):
 
 ```text
 Assigning Starting Points for house 0 (Alliance)
@@ -34,66 +33,65 @@ MPlayer_Defeated: frame 1, house id 1, MapIsClear set to true
 MPlayer_Defeated() - Opponent Computer has been defeated
 ```
 
-В рабочем логе (28.12.2026 20:44) было иначе:
+In a working log (2026-12-28 20:44) the sequence was different:
 
 ```text
 Unit cost of 500 derived from 2 units totalling 1000 credits.
 Finished unit generation. Random number is 61443
 ```
 
-Ключ: после `Unit cost of ...` не появлялась строка `Finished unit generation`.
-Значит, цикл генерации стартовых юнитов прерывался досрочно.
+Key point: after `Unit cost of ...` the line `Finished unit generation` did not
+appear. So the starting unit loop exited early.
 
-## Что проверяли и что отпало
+## What was checked and ruled out
 
-- **LuaAPI-моды** (`smart_ai`, `start_logger` и т.д.) — отключены, баг остался.
-- **VentureCore.dll / YurisEchoplacement** — без DLL баг воспроизводится.
-- **Версия spawner DLL** (regular 0.0.0.17, hardened 0.0.0.18, CnCNetYR) — не при чём.
-- **Старые правила из git HEAD** — баг воспроизводится.
-- **`spawn.ini`, `[SpawnLocations]`, карта, страна ИИ, сложность** — баг на всех картах
-  и всех странах ИИ.
-- **Прямой запуск без клиента** (`Syringe.exe -SPAWN ... gamemd-spawn.exe`) —
-  баг воспроизводится, значит клиент и лаунчер не виноваты.
+- **LuaAPI mods** (`smart_ai`, `start_logger`, etc.) — turned off, the bug stayed.
+- **VentureCore.dll / YurisEchoplacement** — the bug reproduces without the DLL.
+- **Spawner DLL version** (regular 0.0.0.17, hardened 0.0.0.18, CnCNetYR) — not the cause.
+- **Old rules from git HEAD** — the bug reproduces.
+- **`spawn.ini`, `[SpawnLocations]`, map, AI country, difficulty** — the bug appears on all
+  maps and all AI countries.
+- **Direct launch without the client** (`Syringe.exe -SPAWN ... gamemd-spawn.exe`) —
+  the bug reproduces, so the client and launcher are not the cause.
 
-Предыдущая версия документа (`TROUBLESHOOTING-INSTANT-WIN-NO-AI-BASE.md`)
-называла причиной сборку spawner DLL. Это неверно: замена DLL помогала
-случайно (меняла набор стран/правил), а не лечила причину.
+The earlier document (`TROUBLESHOOTING-INSTANT-WIN-NO-AI-BASE.md`) named the
+spawner DLL build as the cause. That is wrong: swapping the DLL helped by
+accident (it changed the set of countries/rules), it did not fix the cause.
 
-## Как нашли причину
+## How the cause was found
 
-1. **Лог.** Нет `Finished unit generation` → выход из функции `0x5d6d80`
-   (`gamemd-spawn.exe`) раньше времени.
-2. **Дизассемблер.** В цикле по домам вызываются виртуальные методы
-   `MPGameModeClass` из `vtable`: `+0xc8` (`SpawnBaseUnits`, `0x5d7030`) и
-   `+0xcc` (`GenerateStartingUnits`, `0x5d70f0`). Если любой вернул `false` —
-   `je 0x5d701b` и ранний `ret 0` без лога.
-3. **Патч-проверка.** Временно (на копии exe) заменили `je` на NOP:
-   - пропуск проверки `SpawnBaseUnits` — баг остался;
-   - пропуск проверки `GenerateStartingUnits` — появилась строка
-     `Finished unit generation`, мгновенного поражения нет.
-   Значит, виновата `GenerateStartingUnits`.
-4. **Внутри `GenerateStartingUnits`** единственный путь к `false` — оба списка
-   кандидатов пусты. Критерии отбора типа юнита:
-   `AllowedToStartInMultiplayer`, бит страны в `Owner=`-маске,
-   `TechLevel` и исключение `BaseUnit`.
-5. **Замер в рантайме.** Небольшим стабом в свободном месте `.text` залогировали
-   для дома 0 (`Alliance`, бит страны `1 << 1 = 2`): из 157 типов 19 проходят
-   `AllowedToStartInMultiplayer`, но **0** имеют бит `Alliance` в маске владельцев.
-6. **Парсер `Owner=`.** Функция `0x4750d0` режет значение по запятым и для
-   каждого токена вызывает `0x48deb0` → `HouseTypeClass::FindIndexOfName`
-   (`0x5117d0`). Та сравнивает токен с полем `Name=` (`+0x64`) и полем ID
-   (`+0x24`) **в этом порядке** и возвращает индекс первого совпадения.
-7. **Причина.** В `[Americans]` стояло `Name=Alliance` (переименование по лору).
-   Токен `Alliance` совпадал с `Name=` у `[Americans]` (индекс 0) раньше, чем с ID
-   у `[Alliance]` (индекс 1). Бит страны `Alliance` не выставлялся никогда.
-8. **Почему падал весь матч.** Цикл по домам идёт с дома 0. Дом 0 — человек
-   (`Alliance`). Его `GenerateStartingUnits` возвращает `false`, и цикл
-   обрывается до дома 1 (ИИ). У ИИ нет ни MCV, ни юнитов → `MPlayer_Defeated`
-   на кадре 1.
+1. **Log.** No `Finished unit generation` → function `0x5d6d80` in
+   `gamemd-spawn.exe` returned early.
+2. **Disassembly.** The house loop calls virtual methods of `MPGameModeClass`
+   from its `vtable`: `+0xc8` (`SpawnBaseUnits`, `0x5d7030`) and `+0xcc`
+   (`GenerateStartingUnits`, `0x5d70f0`). If either returns `false`, `je 0x5d701b`
+   returns `0` before the log line.
+3. **Patch test.** Temporarily (on a copy of the exe) replaced `je` with NOP:
+   - skipping the `SpawnBaseUnits` check — the bug stayed;
+   - skipping the `GenerateStartingUnits` check — `Finished unit generation`
+     appeared, no instant defeat.
+   So `GenerateStartingUnits` is the culprit.
+4. **Inside `GenerateStartingUnits`** the only path to `false` is when both
+   candidate lists are empty. The type filters are: `AllowedToStartInMultiplayer`,
+   country bit in the `Owner=` mask, `TechLevel`, and `BaseUnit` exclusion.
+5. **Runtime measurement.** A small stub in free space of `.text` logged, for
+   house 0 (`Alliance`, country bit `1 << 1 = 2`): of 157 types, 19 pass
+   `AllowedToStartInMultiplayer`, but **0** have the `Alliance` bit in the owner mask.
+6. **`Owner=` parser.** Function `0x4750d0` splits the value by commas and calls
+   `0x48deb0` → `HouseTypeClass::FindIndexOfName` (`0x5117d0`) for each token.
+   It compares the token with the `Name=` field (`+0x64`) and the ID field
+   (`+0x24`), **in that order**, and returns the index of the first match.
+7. **Cause.** `[Americans]` had `Name=Alliance` (a lore rename). The token
+   `Alliance` matched `Name=` of `[Americans]` (index 0) before the ID of
+   `[Alliance]` (index 1). The `Alliance` country bit was never set.
+8. **Why the whole match failed.** The house loop starts at house 0. House 0 is
+   the human (`Alliance`). Its `GenerateStartingUnits` returns `false`, and the
+   loop stops before house 1 (the AI). The AI has no MCV and no units →
+   `MPlayer_Defeated` on frame 1.
 
-## Исправление
+## Fix
 
-В `rulesmd.ini` и `RULES_CNCNET.INI`:
+In `rulesmd.ini` and `RULES_CNCNET.INI`:
 
 ```ini
 [Americans]
@@ -101,53 +99,52 @@ UIName=Name:Americans
 Name=America
 ```
 
-`Name=` не показывается в списке стран (там используется `UIName=` из CSF),
-поэтому на интерфейс фикс не влияет.
+`Name=` is not shown in the country list (the list uses `UIName=` from CSF),
+so the fix does not change the UI.
 
-## Проверка
+## Verification
 
-Прямой запуск `gamemd-spawn.exe` после правки:
+Direct launch of `gamemd-spawn.exe` after the fix:
 
 ```text
 Unit cost of 743 derived from 7 units totalling 5200 credits.
 Finished unit generation. Random number is 50458
 ```
 
-- `Unit cost`: было `2 units totalling 1000` (только 2 типа), стало
-  `7 units totalling 5200`.
-- `Finished unit generation` появилась.
-- `MPlayer_Defeated: frame 1` отсутствует.
+- `Unit cost`: was `2 units totalling 1000` (only 2 types), now `7 units totalling 5200`.
+- `Finished unit generation` appears.
+- `MPlayer_Defeated: frame 1` is gone.
 
 ## Do
 
-- **Do** искать первую сломанную строку в логе и сравнивать её с рабочим логом
-  из `debug/`.
-- **Do** локализовать функцию по логу (`xref` на строку) и смотреть ветки
-  возврата `false` в дизассемблере.
-- **Do** подтверждать гипотезу минимальным патчем (NOP на ветку) и замером
-  значений в рантайме.
-- **Do** проверять `Name=` у всех секций стран на совпадение с ID стран и с
-  токенами в `Owner=`, `RequiredHouses=`, `ForbiddenHouses=`.
-- **Do** менять только данные (`rulesmd.ini`), если движок ведёт себя по
-  документации; exe не трогать.
-- **Do** после тестов восстановить оригинальный `gamemd-spawn.exe` и `spawn.ini`
-  и проверить это (`cmp` с бэкапом).
-- **Do** записывать в документ, какие гипотезы проверены и отпали.
+- **Do** find the first broken line in the log and compare it with a working log
+  from `debug/`.
+- **Do** locate the function by its log string (`xref`) and inspect the `false`
+  return paths in the disassembly.
+- **Do** confirm a hypothesis with a minimal patch (NOP the branch) and a
+  runtime value check.
+- **Do** check country `Name=` values for clashes with country IDs and with
+  tokens in `Owner=`, `RequiredHouses=`, `ForbiddenHouses=`.
+- **Do** change only data (`rulesmd.ini`) if the engine behaves as documented;
+  do not touch the exe.
+- **Do** restore the original `gamemd-spawn.exe` and `spawn.ini` after tests and
+  verify it (`cmp` with the backup).
+- **Do** record in the document which hypotheses were checked and ruled out.
 
 ## Don't
 
-- **Don't** верить первому объяснению без проверки (замена spawner DLL не
-  лечила причину).
-- **Don't** менять `Name=` страны на слово, которое уже занято ID другой страны
-  или встречается в `Owner=`.
-- **Don't** оставлять патчи в `gamemd-spawn.exe`; временные NOP и лог-стабы
-  нужны только для диагностики.
-- **Don't** править LuaAPI-моды или VentureCore, пока баг воспроизводится в
-  чистом прямом запуске без них.
-- **Don't** менять `spawn.ini` вручную как «фикс»: клиент перезапишет его при
-  следующем запуске.
-- **Don't** считать `Finished unit generation` случайным числом: это индикатор
-  того, что цикл по домам дошёл до конца.
-- **Don't** делать вывод по одному логу: одна и та же строка `Unit cost of 500
-  derived from 2 units totalling 1000 credits` была и в рабочем, и в падающем
-  запуске — отличала их именно строка `Finished unit generation`.
+- **Don't** trust the first explanation without a test (swapping the spawner
+  DLL did not fix the cause).
+- **Don't** rename a country `Name=` to a word that is already an ID of another
+  country or appears in `Owner=`.
+- **Don't** leave patches in `gamemd-spawn.exe`; temporary NOPs and logging stubs
+  are for diagnosis only.
+- **Don't** edit LuaAPI mods or VentureCore while the bug reproduces in a clean
+  direct launch without them.
+- **Don't** edit `spawn.ini` by hand as a "fix": the client overwrites it on the
+  next launch.
+- **Don't** treat `Finished unit generation` as a random number: it is the sign
+  that the house loop reached the end.
+- **Don't** judge by a single log line: `Unit cost of 500 derived from 2 units
+  totalling 1000 credits` appeared in both working and failing runs — the line
+  that separated them was `Finished unit generation`.
